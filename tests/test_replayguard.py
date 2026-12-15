@@ -12,7 +12,7 @@ from __future__ import annotations
 import io
 from decimal import Decimal
 from pathlib import Path
-from typing import TypedDict
+from typing import Any, TypedDict
 
 import pytest
 
@@ -118,6 +118,35 @@ def test_protected_call_raises_replayblocked_for_an_uncertain_action(db: str) ->
         )
     assert excinfo.value.decision.kind is GuardKind.BLOCK_UNCERTAIN
     assert excinfo.value.decision.key is not None
+
+
+def test_deny_reclaim_decision_carries_its_key(db: str) -> None:
+    # Same contract as BLOCK_UNCERTAIN (issue #735): every decision names the
+    # ledger key it is about. DENY_RECLAIM used to be built without the key,
+    # so protected_call hit its `decision.key is not None` checkpoint and
+    # raised a bare AssertionError instead of the documented ReplayBlocked
+    # (issue #1836).
+    seed(db, "send_invoice", "i:4", ActionStatus.FAILED)
+    assert verdict(db, "send_invoice", "i:4").key is not None
+
+
+def test_protected_call_raises_replayblocked_for_a_closed_action(db: str) -> None:
+    # A closed attempt (failed, compensated) must refuse with ReplayBlocked so
+    # the caller can claim again before retrying. The missing key turned the
+    # refusal into an AssertionError callers could not distinguish from a bug
+    # (issue #1836).
+    seed(db, "send_invoice", "i:4", ActionStatus.FAILED)
+    with pytest.raises(ReplayBlocked) as excinfo:
+        protected_call(
+            SQLiteStorage(db),
+            "run_1",
+            action_type="send_invoice",
+            key="i:4",
+            fn=lambda: "SHOULD_NOT_RUN",
+        )
+    assert excinfo.value.decision.kind is GuardKind.DENY_RECLAIM
+    assert excinfo.value.decision.key is not None
+    assert excinfo.value.kind is GuardKind.DENY_RECLAIM
 
 
 def make_run(db: str) -> None:
@@ -450,3 +479,558 @@ def run(*argv: str) -> tuple[int, str, str]:
     out, err = io.StringIO(), io.StringIO()
     code = main(list(argv), out=out, err=err)
     return code, out.getvalue(), err.getvalue()
+
+
+# --- semantic similarity wiring (issue #1029) ------------------------------------ #
+
+
+def seed_with_args(
+    db: str, action_type: str, rendered: str, status: ActionStatus, arguments: dict[str, Any]
+) -> None:
+    """Seed an ACTION_RECORDED row that carries the arguments similarity scores."""
+    from continuum.actions.idempotency import idempotency_key
+    from continuum.events import EventType
+
+    key = idempotency_key(action_type, None, scope="run_1", key=rendered)
+    action = {
+        "action_id": f"a_{rendered}_{status.value}",
+        "action_type": action_type,
+        "run_id": "run_1",
+        "arguments": arguments,
+        "status": status.value,
+    }
+    with SQLiteStorage(db) as store:
+        store.append_event("run_1", EventType.ACTION_RECORDED, {"key": key, "action": action})
+
+
+def similarity_verdict(
+    db: str,
+    action_type: str,
+    rendered: str,
+    arguments: dict[str, Any],
+    similarity: Any | None,
+):
+    from continuum.actions.ledger import fold_action_events
+
+    with SQLiteStorage(db) as store:
+        folded = fold_action_events(store.read_events("run_1"))
+    return evaluate(
+        action_type=action_type,
+        rendered_key=rendered,
+        run_id="run_1",
+        actions_by_key=folded,
+        similarity=similarity,
+        arguments=arguments,
+    )
+
+
+_PARAPHRASED = {
+    "customer": "acme",
+    "invoice_id": "INV-001",
+    "note": "settle the outstanding amount for INV-001",
+}
+
+
+def test_similarity_defaults_to_exact_so_a_paraphrase_stays_unclaimed(db: str) -> None:
+    # Regression guard: with no similarity configured, the rephrased call must
+    # still miss its prior claim. Silently defaulting to fuzzy would suppress
+    # side effects an operator never opted out of.
+    seed_with_args(db, "send_invoice", "pay INV-001", ActionStatus.COMPLETED, _PARAPHRASED)
+    decision = similarity_verdict(
+        db,
+        "send_invoice",
+        "settle outstanding amount for INV-001",
+        {**_PARAPHRASED, "note": "please settle the outstanding amount for INV-001"},
+        similarity=None,
+    )
+    assert decision.kind is GuardKind.DENY_UNCLAIMED
+
+
+def test_fuzzy_similarity_recognises_a_paraphrased_completed_action(db: str) -> None:
+    from continuum.actions.ledger import fold_action_events
+    from continuum.replay_similarity import SimilarityConfig
+
+    seed_with_args(db, "send_invoice", "pay INV-001", ActionStatus.COMPLETED, _PARAPHRASED)
+    decision = similarity_verdict(
+        db,
+        "send_invoice",
+        "settle outstanding amount for INV-001",
+        {
+            "customer": "acme",
+            "invoice_id": "INV-001",
+            "note": "please settle the outstanding amount for INV-001",
+        },
+        similarity=SimilarityConfig(kind="fuzzy", replay_threshold=0.60),
+    )
+    # The verdict is the dedup one, and it answers from the prior claim rather
+    # than the rendered key, so the caller can find the stored result.
+    assert decision.kind is GuardKind.SKIP_DUPLICATE
+    assert "matched by fuzzy similarity" in decision.reason
+    with SQLiteStorage(db) as store:
+        folded = fold_action_events(store.read_events("run_1"))
+    assert folded[decision.key].status is ActionStatus.COMPLETED
+
+
+def test_fuzzy_similarity_leaves_a_divergent_call_unclaimed(db: str) -> None:
+    # The fork band exists so a genuinely different call is not swallowed by
+    # the dedup: this must stay DENY_UNCLAIMED and keep the fork-detection
+    # surface intact.
+    from continuum.replay_similarity import SimilarityConfig
+
+    seed_with_args(db, "send_invoice", "pay INV-001", ActionStatus.COMPLETED, _PARAPHRASED)
+    decision = similarity_verdict(
+        db,
+        "send_invoice",
+        "refund INV-002",
+        {"customer": "globex", "invoice_id": "INV-002", "note": "refund a different invoice"},
+        similarity=SimilarityConfig(kind="fuzzy", replay_threshold=0.60),
+    )
+    assert decision.kind is GuardKind.DENY_UNCLAIMED
+
+
+def test_similarity_does_not_override_an_exact_match(db: str) -> None:
+    # The exact path already answers; similarity must not change that answer,
+    # including when the exact hit is a live claim rather than a completion.
+    from continuum.replay_similarity import SimilarityConfig
+
+    seed_with_args(db, "send_invoice", "pay INV-001", ActionStatus.STARTED, _PARAPHRASED)
+    decision = similarity_verdict(
+        db,
+        "send_invoice",
+        "pay INV-001",
+        _PARAPHRASED,
+        similarity=SimilarityConfig(kind="fuzzy", replay_threshold=0.60),
+    )
+    assert decision.kind is GuardKind.ALLOW
+    assert "matched by fuzzy similarity" not in decision.reason
+
+
+def test_a_similarity_matched_live_claim_stays_unclaimed(db: str) -> None:
+    # A paraphrase of an in-flight (STARTED) action is not this call's claim.
+    # Allowing it would fire the side effect a second time concurrently.
+    # It must stay DENY_UNCLAIMED because semantic matching only adopts completed actions.
+    from continuum.replay_similarity import SimilarityConfig
+
+    seed_with_args(db, "send_invoice", "pay INV-001", ActionStatus.STARTED, _PARAPHRASED)
+    decision = similarity_verdict(
+        db,
+        "send_invoice",
+        "settle outstanding amount for INV-001",
+        {**_PARAPHRASED, "note": "please settle the outstanding amount for INV-001"},
+        similarity=SimilarityConfig(kind="fuzzy", replay_threshold=0.60),
+    )
+    assert decision.kind is GuardKind.DENY_UNCLAIMED
+
+
+def test_similarity_fails_closed_when_the_scan_raises(db: str) -> None:
+    # An embedder that blows up must not turn a denial into an allow. The exact
+    # miss is the safe answer, so the scan degrades to unclaimed.
+    from continuum.replay_similarity import SimilarityConfig
+
+    def broken_embedder(_text: str) -> list[float]:
+        raise RuntimeError("embedding service down")
+
+    seed_with_args(db, "send_invoice", "pay INV-001", ActionStatus.COMPLETED, _PARAPHRASED)
+    decision = similarity_verdict(
+        db,
+        "send_invoice",
+        "settle outstanding amount for INV-001",
+        {**_PARAPHRASED, "note": "please settle the outstanding amount for INV-001"},
+        similarity=SimilarityConfig(kind="embedding", embedder=broken_embedder),
+    )
+    assert decision.kind is GuardKind.DENY_UNCLAIMED
+
+
+def test_similarity_never_matches_across_action_types(db: str) -> None:
+    from continuum.replay_similarity import SimilarityConfig
+
+    seed_with_args(db, "charge_card", "pay INV-001", ActionStatus.COMPLETED, _PARAPHRASED)
+    decision = similarity_verdict(
+        db,
+        "send_invoice",
+        "settle outstanding amount for INV-001",
+        {**_PARAPHRASED, "note": "please settle the outstanding amount for INV-001"},
+        similarity=SimilarityConfig(kind="fuzzy", replay_threshold=0.60),
+    )
+    assert decision.kind is GuardKind.DENY_UNCLAIMED
+
+
+def test_matched_by_similarity_cannot_pose_as_an_exact_duplicate(db: str) -> None:
+    # Structural pin for the review question on #1029: matched_by_similarity is
+    # what separates "answered from a paraphrase of prior work" from "answered
+    # from the call's own exact key", so an adopted match must set the flag,
+    # answer from a *different* ledger key, and say so in the reason, while an
+    # exact hit must leave all three clean even when a fuzzy backend is
+    # configured. If a later edit drops the note, the flag, or the key shift,
+    # this is the test that catches it.
+    from continuum.actions.idempotency import idempotency_key
+    from continuum.replay_similarity import SimilarityConfig
+
+    fuzzy = SimilarityConfig(kind="fuzzy", replay_threshold=0.60)
+    prior_key = str(idempotency_key("send_invoice", None, scope="run_1", key="pay INV-001"))
+    paraphrase_key = str(
+        idempotency_key(
+            "send_invoice", None, scope="run_1", key="settle outstanding amount for INV-001"
+        )
+    )
+
+    seed_with_args(db, "send_invoice", "pay INV-001", ActionStatus.COMPLETED, _PARAPHRASED)
+    replayed = similarity_verdict(
+        db,
+        "send_invoice",
+        "settle outstanding amount for INV-001",
+        {**_PARAPHRASED, "note": "please settle the outstanding amount for INV-001"},
+        similarity=fuzzy,
+    )
+    assert replayed.matched_by_similarity is True
+    # The adopted verdict answers from the prior action's ledger key, not the
+    # key this call rendered, which is the structural signature of a replay.
+    assert replayed.key == prior_key
+    assert replayed.key != paraphrase_key
+    assert "matched by fuzzy similarity" in replayed.reason
+
+    exact = similarity_verdict(
+        db,
+        "send_invoice",
+        "pay INV-001",
+        _PARAPHRASED,
+        similarity=fuzzy,
+    )
+    assert exact.matched_by_similarity is False
+    assert exact.key == prior_key
+    assert "matched by fuzzy similarity" not in exact.reason
+
+
+# --- protected-node claim evidence (issue #2031) --------------------------------- #
+
+
+_INVOICE_ARGS = {"invoice": "INV-001", "customer": "ACME"}
+
+
+def test_protected_call_records_the_calls_arguments_on_its_claim(db: str) -> None:
+    # Parity with the intercept path: a claim opened by
+    # continuum_intercept_action carries the call's arguments, while one opened
+    # by protected_call used to record {}, so two claims for the same kind of
+    # work carried different ledger rows.
+    kind, result = protected_call(
+        SQLiteStorage(db),
+        "run_1",
+        action_type="send_invoice",
+        key="inv:2031",
+        fn=lambda: {"status": "sent"},
+        arguments=_INVOICE_ARGS,
+    )
+    assert kind is GuardKind.ALLOW and result == {"status": "sent"}
+    assert last_action(db).arguments == _INVOICE_ARGS
+
+
+def test_protected_call_without_arguments_keeps_an_empty_row(db: str) -> None:
+    # The default for a caller that has nothing to record stays exactly as it
+    # was: the opt-in is per call site, not a silent behaviour change.
+    protected_call(
+        SQLiteStorage(db),
+        "run_1",
+        action_type="send_invoice",
+        key="inv:2031-default",
+        fn=lambda: {"status": "sent"},
+    )
+    assert last_action(db).arguments == {}
+
+
+def test_the_explicit_key_still_governs_a_protected_claim_with_arguments(db: str) -> None:
+    # The arguments describe the work; the explicit key remains the identity,
+    # as for an intercept-path claim. Two calls under one key with different
+    # arguments must still dedupe rather than drift apart the way an
+    # argument-derived key would.
+    protected_call(
+        SQLiteStorage(db),
+        "run_1",
+        action_type="send_invoice",
+        key="inv:2031-idem",
+        fn=lambda: {"status": "sent"},
+        arguments={"invoice": "INV-001"},
+    )
+    kind, value = protected_call(
+        SQLiteStorage(db),
+        "run_1",
+        action_type="send_invoice",
+        key="inv:2031-idem",
+        fn=lambda: {"status": "SHOULD_NOT_RUN"},
+        arguments={"invoice": "INV-999"},
+    )
+    assert kind is GuardKind.SKIP_DUPLICATE
+    assert value == {"status": "sent"}
+
+
+def test_a_similarity_opted_protected_call_answers_from_a_completed_claim(db: str) -> None:
+    # The hazard #1029 was wired to stop, seen through the wrapper: the same
+    # work claimed under protected_call, then requested again after a restore
+    # under a differently rendered key. With the arguments recorded the fuzzy
+    # backend recognises the repeat and the wrapper returns the journalled
+    # result; against an empty row it scored 0.0, the call was denied as
+    # unclaimed, a second claim opened and the side effect fired again.
+    from continuum.replay_similarity import SimilarityConfig
+
+    fired: list[int] = []
+
+    def effect() -> dict[str, object]:
+        fired.append(len(fired))
+        return {"status": "sent"}
+
+    fuzzy = SimilarityConfig(kind="fuzzy")
+    kind1, result1 = protected_call(
+        SQLiteStorage(db),
+        "run_1",
+        action_type="send_invoice",
+        key="pay INV-001",
+        fn=effect,
+        arguments=_INVOICE_ARGS,
+        similarity=fuzzy,
+    )
+    assert kind1 is GuardKind.ALLOW and result1 == {"status": "sent"}
+
+    kind2, result2 = protected_call(
+        SQLiteStorage(db),
+        "run_1",
+        action_type="send_invoice",
+        key="settle outstanding amount for INV-001",
+        fn=effect,
+        arguments=_INVOICE_ARGS,
+        similarity=fuzzy,
+    )
+    assert kind2 is GuardKind.SKIP_DUPLICATE
+    assert result2 == {"status": "sent"}
+    assert len(fired) == 1, "the side effect must not fire a second time"
+
+
+def test_similarity_without_arguments_stays_on_the_exact_path(db: str) -> None:
+    # A caller that opts into semantic matching but records nothing to compare
+    # against gets no guess: the scan needs the call's own arguments to score,
+    # so the wrapper behaves as if similarity were not configured.
+    from continuum.replay_similarity import SimilarityConfig
+
+    protected_call(
+        SQLiteStorage(db),
+        "run_1",
+        action_type="send_invoice",
+        key="pay INV-001",
+        fn=lambda: {"status": "sent"},
+        arguments=_INVOICE_ARGS,
+    )
+    kind, _ = protected_call(
+        SQLiteStorage(db),
+        "run_1",
+        action_type="send_invoice",
+        key="settle outstanding amount for INV-001",
+        fn=lambda: {"status": "sent-again"},
+        similarity=SimilarityConfig(kind="fuzzy"),
+    )
+    assert kind is GuardKind.ALLOW, "no arguments to score means no semantic match"
+
+
+def test_a_protected_call_claim_feeds_fork_detection(db: str) -> None:
+    # detect_fork_candidates derives an action's identity tokens from its
+    # recorded arguments; against {} the neighbour scan saw only the
+    # external_id and never the resources the call actually touched, so work
+    # claimed under protected_call was invisible to fork detection (#259).
+    from continuum.recovery.fork import detect_fork_candidates
+
+    protected_call(
+        SQLiteStorage(db),
+        "run_1",
+        action_type="send_invoice",
+        key="inv:2031-fork",
+        fn=lambda: {"status": "sent"},
+        arguments=_INVOICE_ARGS,
+    )
+    with SQLiteStorage(db) as store:
+        neighbours = detect_fork_candidates(
+            action_type="send_invoice",
+            tool_input=_INVOICE_ARGS,
+            actions_by_key=ActionLedger(store, "run_1").folded(),
+        )
+    assert neighbours, "a denied call must see the resources the protected claim touched"
+    assert {"ACME", "INV-001"} <= set(neighbours[0].shared_tokens)
+
+
+def test_langgraph_protected_node_records_its_input_state(db: str) -> None:
+    # The state fields the decorator already hashes for the identity key are
+    # also what the claim records as its arguments, so a protected node's
+    # ledger row describes the input it acted on instead of an empty one.
+    node = langgraph_protected_node(SQLiteStorage(db), "run_1", key_fields=["invoice", "customer"])(
+        lambda state: {"status": "sent"}
+    )
+    node({"invoice": "INV-001", "customer": "ACME"})
+    assert last_action(db).arguments == {"invoice": "INV-001", "customer": "ACME"}
+
+
+def test_langgraph_protected_node_can_be_opted_into_similarity(db: str) -> None:
+    # Before #2031 a protected node could not opt into semantic matching at
+    # all: protected_call passed neither similarity nor arguments to
+    # evaluate. A re-render of the same intent after a restore, which hashes
+    # to a different identity key, now answers from the journalled result
+    # instead of re-firing the node.
+    from continuum.replay_similarity import SimilarityConfig
+
+    fired: list[int] = []
+
+    def send_invoice(state: object) -> dict[str, object]:
+        fired.append(len(fired))
+        return {"status": "sent"}
+
+    node = langgraph_protected_node(
+        SQLiteStorage(db),
+        "run_1",
+        key_fields=["invoice", "customer"],
+        similarity=SimilarityConfig(kind="fuzzy"),
+    )(send_invoice)
+
+    out1 = node({"invoice": "INV-001", "customer": "ACME"})
+    out2 = node({"invoice": "inv-001", "customer": "acme"})
+
+    assert out1 == {"status": "sent"}
+    assert out2 == {"replayed": True, "status": "sent"}
+    assert len(fired) == 1, "the re-rendered node must replay, not re-fire"
+
+
+def test_langgraph_protected_node_key_fields_isolate_identity(db: str) -> None:
+    # Only the specified key_fields participate in node identity, so changes to
+    # unrelated state fields still resolve to the same claim and replay.
+    fired: list[int] = []
+
+    def handle(state: dict[str, Any]) -> dict[str, object]:
+        fired.append(len(fired))
+        return {"answer": f"for:{state['input_query']}"}
+
+    node = langgraph_protected_node(
+        SQLiteStorage(db),
+        "run_1",
+        key_fields=["input_query"],
+    )(handle)
+
+    out1 = node({"input_query": "status?", "ephemeral": "first", "count": 1})
+    out2 = node({"input_query": "status?", "ephemeral": "second", "count": 2})
+    out3 = node({"input_query": "other?", "ephemeral": "second", "count": 2})
+
+    assert out1 == {"answer": "for:status?"}
+    assert out2 == {"replayed": True, "answer": "for:status?"}
+    assert out3 == {"answer": "for:other?"}
+    assert len(fired) == 2
+
+
+@pytest.mark.parametrize("scalar", ["done", 42])
+def test_langgraph_protected_node_wraps_non_dict_outputs(db: str, scalar: str | int) -> None:
+    # A non-dict return value wraps as {"output": value} on first run and as
+    # {"replayed_output": value} when answered from the memoised claim.
+    fired: list[int] = []
+
+    def handle(state: dict[str, Any]) -> str | int:
+        fired.append(len(fired))
+        return scalar
+
+    node = langgraph_protected_node(SQLiteStorage(db), "run_1")(handle)
+
+    first = node({"tag": repr(scalar)})
+    replay = node({"tag": repr(scalar)})
+
+    assert first == {"output": scalar}
+    assert replay == {"replayed_output": scalar}
+    assert len(fired) == 1
+
+
+def test_evaluate_blocks_similarity_match_to_in_flight_started_action(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Even if a semantic backend matches an in-flight STARTED claim rather than
+    # filtering it out, evaluate refuses with BLOCK_UNCERTAIN instead of
+    # returning ALLOW (which would fire the effect concurrently).
+    from continuum.actions.idempotency import idempotency_key
+    from continuum.replay_similarity import SimilarityConfig
+
+    seed_with_args(db, "send_invoice", "pay INV-001", ActionStatus.STARTED, _PARAPHRASED)
+    prior_key = str(idempotency_key("send_invoice", None, scope="run_1", key="pay INV-001"))
+
+    def match_started(**_: Any) -> tuple[str, dict[str, Any]]:
+        return "replay", {"__ledger_key__": prior_key, "status": "started"}
+
+    monkeypatch.setattr("continuum.replay_similarity.classify_call", match_started)
+    decision = similarity_verdict(
+        db,
+        "send_invoice",
+        "settle INV-001",
+        _PARAPHRASED,
+        similarity=SimilarityConfig(kind="fuzzy", replay_threshold=0.60),
+    )
+    assert decision.kind is GuardKind.BLOCK_UNCERTAIN
+    assert decision.matched_by_similarity is True
+    assert decision.key == prior_key
+    assert "resembles an in-flight claim" in decision.reason
+    assert "wait for it to settle or claim this call explicitly" in decision.reason
+
+
+def test_similar_action_rejects_invalid_key_missing_and_mismatched_action_type(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from continuum.actions.idempotency import idempotency_key
+    from continuum.replay_similarity import SimilarityConfig
+
+    seed_with_args(db, "charge_card", "pay INV-001", ActionStatus.COMPLETED, _PARAPHRASED)
+    other_type_key = str(idempotency_key("charge_card", None, scope="run_1", key="pay INV-001"))
+    fuzzy = SimilarityConfig(kind="fuzzy", replay_threshold=0.60)
+
+    def _stub(match: dict[str, Any]):
+        return lambda **_: ("replay", match)
+
+    for bad_match in (
+        {"__ledger_key__": 123},
+        {"__ledger_key__": "missing-ledger-key"},
+        {"__ledger_key__": other_type_key},
+    ):
+        monkeypatch.setattr("continuum.replay_similarity.classify_call", _stub(bad_match))
+        decision = similarity_verdict(
+            db,
+            "send_invoice",
+            "settle INV-001",
+            _PARAPHRASED,
+            similarity=fuzzy,
+        )
+        assert decision.kind is GuardKind.DENY_UNCLAIMED
+
+
+def test_complete_degrades_to_repr_envelope_when_journal_sanitization_raises(db: str) -> None:
+    # Ambiguous string-coerced dict keys make canonical_sanitize raise ValueError
+    # inside ledger.complete; _complete degrades only the journal to a repr
+    # envelope while returning the caller's original result on the live call.
+    from continuum.replayguard import RESULT_ENVELOPE_KEY
+
+    ambiguous: dict[Any, str] = {1: "int-key", "1": "str-key"}
+    fired: list[int] = []
+
+    def effect() -> dict[Any, str]:
+        fired.append(len(fired))
+        return ambiguous
+
+    kind1, result1 = protected_call(
+        SQLiteStorage(db),
+        "run_1",
+        action_type="charge_card",
+        key="card:ambiguous-keys",
+        fn=effect,
+    )
+    assert kind1 is GuardKind.ALLOW
+    assert result1 is ambiguous
+
+    recorded = last_action(db)
+    assert recorded.status is ActionStatus.COMPLETED
+    assert recorded.result == {RESULT_ENVELOPE_KEY: repr(ambiguous)}
+
+    kind2, result2 = protected_call(
+        SQLiteStorage(db),
+        "run_1",
+        action_type="charge_card",
+        key="card:ambiguous-keys",
+        fn=effect,
+    )
+    assert kind2 is GuardKind.SKIP_DUPLICATE
+    assert result2 == repr(ambiguous)
+    assert len(fired) == 1

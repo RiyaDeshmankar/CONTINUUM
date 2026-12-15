@@ -8,17 +8,20 @@ real via a Postgres 16 service container.
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Iterator
 from itertools import count
+from pathlib import Path
 
 import pytest
 
 from continuum.actions import ActionLedger
 from continuum.checkpoint import CheckpointManager
 from continuum.events import EventType
-from continuum.models import Action, ActionStatus, Origin, Run, RunStatus
+from continuum.models import Action, ActionStatus, Origin, Run, RunStatus, utcnow
 from continuum.storage.base import ConcurrentWriteError, RunNotFound
+from continuum.storage.blob import is_offload_descriptor
 from continuum.storage.postgres import PostgresStorage
 
 DSN = os.environ.get("CONTINUUM_TEST_POSTGRES_DSN")
@@ -85,6 +88,156 @@ def test_active_run_resolution_skips_terminal(storage: PostgresStorage) -> None:
     active = storage.get_active_run()
     assert active is not None
     assert active.run_id == "pg_live"
+
+
+def test_run_completed_flips_the_run_row(storage: PostgresStorage) -> None:
+    """The log is the source of truth on this backend too.
+
+    ``append_event`` used to leave the run row alone on Postgres, so a run
+    closed by appending RUN_COMPLETED -- the path adapters and the MCP tool
+    take, with no access to ``update_run`` -- stayed "started" and kept being
+    returned as the active run. The shared-suite database already holds runs
+    from other tests, so the assert on ``get_active_run`` is scoped to this
+    run rather than to the whole store.
+    """
+    make_run(storage, "pg_complete", "close me")
+    storage.append_event("pg_complete", EventType.RUN_STARTED, {"goal": "close me"})
+    assert storage.get_run("pg_complete").status is RunStatus.STARTED
+
+    event = storage.append_event("pg_complete", EventType.RUN_COMPLETED, {"closed_by": "agent"})
+
+    row = storage.get_run("pg_complete")
+    assert row.status is RunStatus.COMPLETED
+    # The row names the moment the run finished, not a clock read later.
+    assert row.updated_at == event.timestamp
+
+
+def test_run_completed_is_idempotent_on_the_row(storage: PostgresStorage) -> None:
+    # A second RUN_COMPLETED (a double-click, a retried tool call) must not
+    # un-finish the row and must not raise: the run stays closed.
+    make_run(storage, "pg_twice", "close twice")
+    storage.append_event("pg_twice", EventType.RUN_STARTED, {"goal": "close twice"})
+    storage.append_event("pg_twice", EventType.RUN_COMPLETED, {})
+
+    storage.append_event("pg_twice", EventType.RUN_COMPLETED, {})
+
+    assert storage.get_run("pg_twice").status is RunStatus.COMPLETED
+
+
+def test_append_sealed_run_completed_also_flips_the_row(storage: PostgresStorage) -> None:
+    # ``append_sealed`` is the entry point for import/export and replay, and a
+    # log copied in through it holds the same truth on Postgres: RUN_COMPLETED
+    # means finished, and the row must agree.
+    make_run(storage, "pg_sealed", "replay me")
+    before = storage.append_event("pg_sealed", EventType.RUN_STARTED, {"goal": "replay me"})
+
+    from continuum.events import Event
+
+    storage.append_sealed(
+        Event(
+            run_id="pg_sealed",
+            sequence=before.sequence + 1,
+            type=EventType.RUN_COMPLETED,
+            payload={"closed_by": "replay"},
+            prev_hash=before.hash,
+        ).sealed()
+    )
+
+    assert storage.get_run("pg_sealed").status is RunStatus.COMPLETED
+
+
+@pytest.fixture
+def fail_run_update_at_commit(storage: PostgresStorage) -> Iterator[None]:
+    """Make every UPDATE of the runs row fail when the transaction commits.
+
+    A ``CONSTRAINT TRIGGER`` marked DEFERRABLE fires inside the COMMIT, not at
+    the UPDATE statement, so the append reaches a real commit-time failure: the
+    row update and the event insert must roll back together. The trigger and
+    its function are drop-in test scaffolding and come down again afterwards.
+    """
+    storage._connection.execute(
+        """
+        CREATE OR REPLACE FUNCTION continuum_fail_closure() RETURNS trigger AS
+        $fn$
+        BEGIN
+            RAISE EXCEPTION 'injected commit-time failure';
+        END;
+        $fn$
+        LANGUAGE plpgsql
+        """
+    )
+    storage._connection.execute(
+        """
+        CREATE CONSTRAINT TRIGGER continuum_fail_closure_trigger
+        AFTER UPDATE ON runs
+        DEFERRABLE INITIALLY DEFERRED
+        FOR EACH ROW EXECUTE FUNCTION continuum_fail_closure()
+        """
+    )
+    yield
+    storage._connection.execute("DROP TRIGGER IF EXISTS continuum_fail_closure_trigger ON runs")
+    storage._connection.execute("DROP FUNCTION IF EXISTS continuum_fail_closure()")
+
+
+def test_a_close_that_fails_to_commit_keeps_the_resume_banner(
+    storage: PostgresStorage,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fail_run_update_at_commit: None,
+) -> None:
+    # As on SQLite: the pointer unlinked before the COMMIT would vanish even
+    # when the close itself rolled back. The clear follows the commit, so a
+    # failed close leaves the still-active run's banner alone.
+    monkeypatch.chdir(tmp_path)
+    pointer = tmp_path / ".continuum" / "resume.json"
+    pointer.parent.mkdir(parents=True, exist_ok=True)
+    pointer.write_text(json.dumps({"run_id": "pg_banner"}), encoding="utf-8")
+
+    make_run(storage, "pg_banner", "commit fails")
+    storage.append_event("pg_banner", EventType.RUN_STARTED, {"goal": "commit fails"})
+
+    with pytest.raises(Exception, match="injected commit-time failure"):
+        storage.append_event("pg_banner", EventType.RUN_COMPLETED, {"closed_by": "agent"})
+
+    assert json.loads(pointer.read_text(encoding="utf-8"))["run_id"] == "pg_banner"
+    # The commit rolled back, so the run it was closing is still open. The
+    # database is shared, so assert on this run rather than get_active_run.
+    assert storage.get_run("pg_banner").status is RunStatus.STARTED
+
+
+def test_a_sealed_close_that_fails_to_commit_keeps_the_resume_banner(
+    storage: PostgresStorage,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fail_run_update_at_commit: None,
+) -> None:
+    # The import/export and replay entry point holds the same invariant on
+    # Postgres: a closed log whose commit fails leaves the pointer intact.
+    monkeypatch.chdir(tmp_path)
+    pointer = tmp_path / ".continuum" / "resume.json"
+    pointer.parent.mkdir(parents=True, exist_ok=True)
+    pointer.write_text(json.dumps({"run_id": "pg_sealed_banner"}), encoding="utf-8")
+
+    make_run(storage, "pg_sealed_banner", "commit fails")
+    before = storage.append_event(
+        "pg_sealed_banner", EventType.RUN_STARTED, {"goal": "commit fails"}
+    )
+
+    from continuum.events import Event
+
+    sealed = Event(
+        run_id="pg_sealed_banner",
+        sequence=before.sequence + 1,
+        type=EventType.RUN_COMPLETED,
+        payload={"closed_by": "replay"},
+        prev_hash=before.hash,
+    ).sealed()
+
+    with pytest.raises(Exception, match="injected commit-time failure"):
+        storage.append_sealed(sealed)
+
+    assert json.loads(pointer.read_text(encoding="utf-8"))["run_id"] == "pg_sealed_banner"
+    assert storage.get_run("pg_sealed_banner").status is RunStatus.STARTED
 
 
 def test_fork_lineage_survives_the_round_trip(storage: PostgresStorage) -> None:
@@ -490,6 +643,77 @@ def test_pg_action_index_drift_stays_zero_with_non_action_events_between_actions
     assert {k: v for k, (_, v) in canonical.items()} == stored
 
 
+def test_pg_action_index_covers_an_offloaded_sealed_event(tmp_path: Path) -> None:
+    """An offloaded ACTION_* event keeps its index row through import (#1923).
+
+    ``append_sealed`` used to index the blob descriptor instead of the action
+    it describes, so a run exported through ``extend_events`` lost the
+    cross-run idempotency row for any action oversized enough to offload -- the
+    sibling of the SQLite gap, in the second engine.
+    """
+    import psycopg
+    from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
+    blobs = tmp_path / "blobs"
+    stores: list[tuple[PostgresStorage, str]] = []
+
+    def throwaway() -> PostgresStorage:
+        name = f"iso_{os.getpid()}_{next(_iso_counter)}"
+        admin = psycopg.connect(DSN, autocommit=True)
+        try:
+            admin.execute(f'CREATE DATABASE "{name}"')
+        finally:
+            admin.close()
+        params = conninfo_to_dict(DSN)
+        params["dbname"] = name
+        store = PostgresStorage(
+            make_conninfo(**params),
+            storage_dir=blobs,
+            payload_offload_bytes=50,
+        )
+        stores.append((store, name))
+        return store
+
+    try:
+        store_a = throwaway()
+        make_run(store_a, "pg_sealed", "export an offloaded action")
+        event = store_a.append_event(
+            "pg_sealed",
+            EventType.ACTION_RECORDED,
+            {
+                "key": "action:id:pg77",
+                "action": Action(
+                    action_id="act_pg",
+                    run_id="pg_sealed",
+                    action_type="shell",
+                    arguments={"cmd": "echo " + "z" * 200},
+                    status=ActionStatus.STARTED,
+                    created_at=utcnow(),
+                ).model_dump(mode="json"),
+            },
+        )
+        assert is_offload_descriptor(event.payload)
+        exported = list(store_a.read_events("pg_sealed", rehydrate=False))
+
+        store_b = throwaway()  # same blob dir, as on a shared host
+        store_b.create_run(Run(run_id="pg_sealed", goal="import"))
+        store_b.extend_events(exported)
+
+        found = store_b.foreign_action("action:id:pg77", exclude_run="other_run")
+        assert found is not None
+        assert found.action_id == "act_pg"
+        assert store_b.action_index_drift() == 0
+        assert store_b.rebuild_action_index() == 0
+    finally:
+        for store, name in stores:
+            store.close()
+            admin = psycopg.connect(DSN, autocommit=True)
+            try:
+                admin.execute(f'DROP DATABASE IF EXISTS "{name}"')
+            finally:
+                admin.close()
+
+
 def test_pg_action_index_stays_clean_after_a_rebuild_and_further_appends(
     isolated_storage: PostgresStorage,
 ) -> None:
@@ -689,3 +913,68 @@ def test_pg_action_index_drift_skips_malformed_json_payload(
     assert result["archived"] >= 1
     assert any(e.type is EventType.EVENT_LOG_ANCHORED for e in storage.read_events("pg_anchor"))
     assert storage.verify_events("pg_anchor").ok, "chain must still verify after a safe compact"
+
+
+def test_pg_verify_accounts_for_the_archived_prefix(storage: PostgresStorage) -> None:
+    """Issue #1814, Postgres twin of the SQLite regression in
+    tests/test_compaction.py: verify_events counted only live rows in
+    ``checked`` and seeded ``trusted_through`` at 0, so the report
+    understated the audit on a compacted run and one bad live row discarded
+    a fully verified archive prefix."""
+    run_id = f"pg_1814_{next(_iso_counter)}"
+    make_run(storage, run_id)
+    for i in range(10):
+        storage.append_event(run_id, EventType.TASK_UPDATED, {"task": f"t_{i}"})
+    storage.compact_run(run_id, through_sequence=5)
+
+    archived = list(storage.read_archived_events(run_id))
+    live = list(storage.read_events(run_id))
+    assert [e.sequence for e in archived] == [1, 2, 3, 4, 5]
+
+    clean = storage.verify_events(run_id)
+    assert clean.ok, [v.kind for v in clean.violations]
+    assert clean.checked == len(archived) + len(live)
+    assert clean.trusted_through[run_id] == live[-1].sequence
+
+    # Tamper with the first live row: the archive verified in full, so
+    # trusted_through must keep it instead of collapsing to 0.
+    storage._connection.execute(
+        f"UPDATE events SET hash = 'bad_hash' WHERE run_id = '{run_id}' "
+        f"AND sequence = (SELECT MIN(sequence) FROM events WHERE run_id = '{run_id}')"
+    )
+    tampered = storage.verify_events(run_id)
+
+    assert tampered.ok is False
+    assert any(v.kind == "TAMPERED_CONTENT" for v in tampered.violations)
+    assert tampered.checked == len(archived) + len(live)
+    assert tampered.trusted_through[run_id] == archived[-1].sequence
+
+
+def test_postgres_atomic_claim_concurrency(storage: PostgresStorage) -> None:
+    """Concurrent claims on PostgreSQL produce at most one winner via advisory lock."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from continuum.actions.ledger import LedgerError
+    from continuum.models import UnknownSideEffect
+
+    make_run(storage, "pg_atomic", "atomic claim verification")
+
+    def claim(i: int) -> str:
+        ledger = ActionLedger(storage, "pg_atomic")
+        try:
+            outcome = ledger.claim("charge.pg", {"cents": 9900}, key="k_pg")
+            if outcome.fresh:
+                try:
+                    ledger.complete(outcome.key, result={"tx": f"pg-{i}"})
+                    return "proceed"
+                except LedgerError:
+                    return "ambiguous"
+            return "dedup"
+        except (UnknownSideEffect, LedgerError):
+            return "ambiguous"
+
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        outcomes = list(pool.map(claim, range(16)))
+
+    assert outcomes.count("proceed") <= 1
+    assert set(outcomes) <= {"proceed", "dedup", "ambiguous"}

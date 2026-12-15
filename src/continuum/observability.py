@@ -30,6 +30,9 @@ __all__ = [
     "UNKNOWN_SIDE_EFFECTS",
     "RECOVERIES_RESUMED",
     "RECOVERIES_BLOCKED",
+    "RISK_POLICY_LOAD_FALLBACK",
+    "RISKS_INGESTED",
+    "RISKS_DROPPED",
 ]
 
 
@@ -41,6 +44,14 @@ ACTIONS_COMPLETED = "actions.completed"
 UNKNOWN_SIDE_EFFECTS = "actions.unknown_side_effects"
 RECOVERIES_RESUMED = "recoveries.resumed"
 RECOVERIES_BLOCKED = "recoveries.blocked"
+#: A .continuum/risk-policy.json failed validation, so assessment fell back to
+#: the conservative built-in defaults instead of dropping risk signals.
+RISK_POLICY_LOAD_FALLBACK = "risk_policy.load_fallback"
+#: Risk-signal ingestion (issue #1425): what landed, and what a sick feed cost.
+#: The dropped counter is the one that moves when a monitoring stream goes bad,
+#: which is exactly when it must not take the run it is watching down with it.
+RISKS_INGESTED = "risks.ingested"
+RISKS_DROPPED = "risks.dropped"
 
 
 class _Timer:
@@ -154,6 +165,9 @@ def reset_metrics() -> None:
 
 _STATUS_SYMBOL = {
     StateStatus.VALID: "[ok]",
+    # PARTIAL is degraded-but-known (context-compacted evidence), not unknown:
+    # the tilde marks "partially there" rather than "could not tell".
+    StateStatus.PARTIAL: "[~~]",
     StateStatus.STALE: "[--]",
     StateStatus.CONFLICTED: "[xx]",
     StateStatus.UNKNOWN: "[??]",

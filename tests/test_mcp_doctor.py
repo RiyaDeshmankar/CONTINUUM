@@ -191,7 +191,18 @@ def test_scripts_dir_follows_the_venv_not_the_symlink(monkeypatch: Any, tmp_path
     venv_bin = tmp_path / "venv" / _SCRIPTS_SUBDIR
     venv_bin.mkdir(parents=True)
     venv_python = venv_bin / "python"
-    venv_python.symlink_to(sys.executable)
+    try:
+        venv_python.symlink_to(sys.executable)
+    except OSError as exc:
+        # The premise of this test is a venv whose python is a symlink. Windows
+        # only lets an unprivileged process create one with Developer Mode on;
+        # without it the failure is the environment, so say so and skip rather
+        # than report a defect that is not there.
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip(
+                "creating a symlink needs Developer Mode or administrator rights on Windows"
+            )
+        raise
 
     monkeypatch.setattr(sys, "executable", str(venv_python))
     monkeypatch.setattr(
@@ -1351,3 +1362,172 @@ def test_every_host_registration_is_found_and_its_env_is_read(
         doctor._registration_env(registration).get("CONTINUUM_MCP_MUTATING_CLIENTS")
         == profile["mutating_clients"]
     ), f"{host} env was read through the wrong key"
+
+
+def test_find_registration_prefers_the_local_scope_over_the_committed_one(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """The effective registration is the local one, so that is what the doctor reads (#1764).
+
+    Both the CLI's ``--scope`` help and the install path state local wins over
+    the committed ``.mcp.json``. The sites used to be read project first, so a
+    checkout carrying both scopes had the permission probe declare the client
+    name of a registration the host ignores while the effective one bakes a
+    different name.
+    """
+    home = _isolated_home(monkeypatch, tmp_path)
+    project = tmp_path / "project"
+    project.mkdir()
+
+    _write_registration(project, "committed-name")
+    (home / ".claude.json").write_text(
+        json.dumps(
+            {
+                "projects": {
+                    str(project): {
+                        "mcpServers": {
+                            SERVER_NAME: {
+                                "type": "stdio",
+                                "command": str(SCRIPTS_DIR / "continuum-mcp"),
+                                "args": ["--db", str(project / "continuum.db")],
+                                "env": {"CONTINUUM_MCP_MUTATING_CLIENTS": "effective-name"},
+                            }
+                        }
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    found = find_registration(project)
+
+    assert found is not None
+    assert found["scope"] == "local"
+    assert found["baked_client"] == "effective-name"
+
+
+def test_find_registration_still_reads_the_committed_entry_without_a_local_one(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """No local registration means the committed one is read, and cited as such."""
+    _isolated_home(monkeypatch, tmp_path)
+    _write_registration(tmp_path, "committed-name")
+
+    found = find_registration(tmp_path)
+
+    assert found is not None
+    assert found["scope"] == "project"
+    assert found["baked_client"] == "committed-name"
+
+
+def test_find_registration_prefers_the_project_file_over_a_global_user_one(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """Cursor has no nested local scope, so its ``local_settings`` is the global file (#1853).
+
+    ``~/.cursor/mcp.json`` is one file applied to every project on the
+    machine; it is not a local-scope registration for this checkout the way
+    claude-code's ``~/.claude.json`` section is. The sites used to iterate
+    ``local`` first across every host, which yielded that global file under
+    the ``"local"`` scope ahead of the project's own ``.cursor/mcp.json``, so
+    the doctor diagnosed a registration the operator wrote globally as though
+    it were the one this checkout runs.
+    """
+    home = _isolated_home(monkeypatch, tmp_path)
+    project = tmp_path / "project"
+    project.mkdir()
+    cursor_dir = project / ".cursor"
+    cursor_dir.mkdir()
+
+    entry = {
+        "type": "stdio",
+        "command": str(SCRIPTS_DIR / "continuum-mcp"),
+        "args": ["--db", str(project / "continuum.db")],
+        "env": {"CONTINUUM_MCP_MUTATING_CLIENTS": "project-name"},
+    }
+    (cursor_dir / "mcp.json").write_text(
+        json.dumps({"mcpServers": {SERVER_NAME: entry}}, indent=2), encoding="utf-8"
+    )
+    global_entry = dict(entry)
+    global_entry["env"] = {"CONTINUUM_MCP_MUTATING_CLIENTS": "global-name"}
+    (home / ".cursor").mkdir()
+    (home / ".cursor" / "mcp.json").write_text(
+        json.dumps({"mcpServers": {SERVER_NAME: global_entry}}, indent=2), encoding="utf-8"
+    )
+
+    found = find_registration(project)
+
+    assert found is not None
+    assert found["scope"] == "project", "the project's own file must lead for cursor"
+    assert found["baked_client"] == "project-name"
+    assert found["settings_path"] == cursor_dir / "mcp.json"
+
+
+def test_find_registration_reads_a_global_registration_as_user_scope(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """A cursor registration that lives only globally is cited as user-wide (#1853).
+
+    ``local`` is not a real scope for cursor: its local and user settings are
+    one file, read from the same top-level container. Reporting such a
+    registration as ``"local"`` would describe a project-scoped registration
+    that does not exist, so the doctor cites the user scope it actually has.
+    """
+    home = _isolated_home(monkeypatch, tmp_path)
+    project = tmp_path / "project"
+    project.mkdir()
+    (home / ".cursor").mkdir()
+    global_entry = {
+        "type": "stdio",
+        "command": str(SCRIPTS_DIR / "continuum-mcp"),
+        "args": ["--db", str(project / "continuum.db")],
+        "env": {"CONTINUUM_MCP_MUTATING_CLIENTS": "global-name"},
+    }
+    (home / ".cursor" / "mcp.json").write_text(
+        json.dumps({"mcpServers": {SERVER_NAME: global_entry}}, indent=2), encoding="utf-8"
+    )
+
+    found = find_registration(project)
+
+    assert found is not None
+    assert found["scope"] == "user", "a cursor global registration is user-wide, not local"
+    assert found["baked_client"] == "global-name"
+
+
+# --- _entry_at config-error refusal (#2452) ---------------------------------- #
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param('{"mcpServers": []}', id="servers-container-is-a-list"),
+        pytest.param('{"mcpServers": "not-an-object"}', id="servers-container-is-a-string"),
+    ],
+)
+def test_an_entry_in_a_malformed_servers_container_reads_as_absent(
+    tmp_path: Path, body: str
+) -> None:
+    """``find`` raising ``ConfigError`` is a finding about the file, not a crash (#2452).
+
+    The file parses, so ``read_document`` succeeds and the first guard is
+    passed. It is the shape lookup that refuses, and ``_entry_at`` must answer
+    ``None`` instead of letting the error out of a diagnosis run on a machine
+    that is already broken.
+    """
+    settings = tmp_path / ".mcp.json"
+    settings.write_text(body, encoding="utf-8")
+
+    with pytest.raises(configfmt.ConfigError):
+        host_shape("claude-code").find(json.loads(body), "project", tmp_path, SERVER_NAME)
+
+    assert doctor._entry_at(settings, "claude-code", "project", tmp_path) is None
+
+
+def test_an_entry_in_a_well_formed_servers_container_is_returned(tmp_path: Path) -> None:
+    """The same lookup on a well-formed file returns the entry itself (#2452)."""
+    entry = {"command": "continuum-mcp", "args": []}
+    settings = tmp_path / ".mcp.json"
+    settings.write_text(json.dumps({"mcpServers": {SERVER_NAME: entry}}), encoding="utf-8")
+
+    assert doctor._entry_at(settings, "claude-code", "project", tmp_path) == entry

@@ -51,6 +51,7 @@ from continuum.storage.blob import (
     is_offload_descriptor,
     load_blob_payload,
     maybe_offload_payload,
+    rehydrate_for_index,
 )
 from continuum.storage.migrations import SCHEMA_VERSION, migrate_schema
 
@@ -73,11 +74,18 @@ def _maintain_action_index(
     entry = index_entry_from_payload(event.type, target_payload)
     if entry is None:
         return
-    key, run_id, action_id, status, action_json = entry
+    key, run_id, action_id, status, action_json, rendered_key = entry
     conn.execute(
-        "INSERT OR REPLACE INTO action_index(key, run_id, action_id, status, "
-        "updated_seq, action_json) VALUES (?, ?, ?, ?, ?, ?)",
-        (key, run_id, action_id, status, order_seq, action_json),
+        "INSERT INTO action_index(key, run_id, action_id, status, "
+        "updated_seq, action_json, rendered_key) VALUES (?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET "
+        "run_id = excluded.run_id, "
+        "action_id = excluded.action_id, "
+        "status = excluded.status, "
+        "updated_seq = excluded.updated_seq, "
+        "action_json = excluded.action_json, "
+        "rendered_key = COALESCE(excluded.rendered_key, action_index.rendered_key)",
+        (key, run_id, action_id, status, order_seq, action_json, rendered_key),
     )
 
 
@@ -201,14 +209,46 @@ class SQLiteStorage(Storage):
         """Exclusive write transaction. Rolls back on any exception."""
         with self._lock:
             connection = self._live_connection()
-            connection.execute("BEGIN IMMEDIATE")
+            nested = connection.in_transaction
+            if not nested:
+                connection.execute("BEGIN IMMEDIATE")
             try:
                 yield connection
             except BaseException:
-                connection.execute("ROLLBACK")
+                if not nested and connection.in_transaction:
+                    connection.execute("ROLLBACK")
                 raise
             else:
-                connection.execute("COMMIT")
+                if not nested and connection.in_transaction:
+                    connection.execute("COMMIT")
+
+    @contextmanager
+    def atomic_claim(self, run_id: str, key: str | None = None) -> Iterator[None]:
+        """Wrap resolve and append in a single BEGIN IMMEDIATE transaction.
+
+        Ensures that reading previous actions and writing the new action claim
+        occur within one exclusive SQLite transaction, preventing race conditions
+        where concurrent writers both observe an unclaimed key and both append.
+        """
+        with self._lock:
+            conn = self._live_connection()
+            nested = conn.in_transaction
+            if not nested:
+                conn.execute("BEGIN IMMEDIATE")
+            commit_on_exit = False
+            try:
+                yield
+                commit_on_exit = True
+            except BaseException as exc:
+                if type(exc).__name__ in ("UnknownSideEffect", "GrantDenied", "LedgerError"):
+                    commit_on_exit = True
+                raise
+            finally:
+                if not nested and conn.in_transaction:
+                    if commit_on_exit:
+                        conn.execute("COMMIT")
+                    else:
+                        conn.execute("ROLLBACK")
 
     @contextmanager
     def _read(self) -> Iterator[sqlite3.Connection]:
@@ -381,6 +421,7 @@ class SQLiteStorage(Storage):
         source: Origin = Origin.DETERMINISTIC,
     ) -> Event:
         """Append one chained event in a write transaction and return it."""
+        completed = type is EventType.RUN_COMPLETED
         with self._write() as conn:
             event = self._append_chained(
                 conn,
@@ -391,6 +432,8 @@ class SQLiteStorage(Storage):
                 expected_sequence=expected_sequence,
                 source=source,
             )
+        if completed:
+            self._clear_pointer(run_id)
         return event
 
     def _append_chained(
@@ -460,7 +503,54 @@ class SQLiteStorage(Storage):
             prev_hash=head["hash"] if head else None,
         ).sealed()
         self._insert_event(conn, event, raw_payload=raw_payload)
+        if type is EventType.RUN_COMPLETED:
+            # The log is the source of truth: a recorded RUN_COMPLETED *is* the
+            # run finishing, so the run row must flip in the same transaction.
+            # Appending the event and flipping the row were two separate steps
+            # every caller had to remember to pair, and the one caller that
+            # cannot - an adapter or an agent closing its own run over MCP, with
+            # no access to update_run - left the row on "started" forever. A
+            # finished run then stayed get_active_run()'s answer, and the
+            # SessionStart banner advertised it as interrupted and pending on
+            # every fresh session, which is the hijack cmd_complete exists to
+            # prevent.
+            self._complete_run(conn, run_id, event.timestamp.isoformat())
         return event
+
+    def _complete_run(self, conn: sqlite3.Connection, run_id: str, at: str) -> None:
+        """Flip a run to COMPLETED inside the append transaction.
+
+        Called only when the appended event is ``RUN_COMPLETED``, from both the
+        live and the sealed append paths, so the row and the log agree no matter
+        who appended it. ``at`` is the event's own timestamp, so the row's
+        ``updated_at`` names the moment the run finished rather than a clock
+        read a few microseconds later.
+
+        The resume pointer is deliberately NOT cleared here: the unlink runs
+        after the transaction has committed (see :meth:`_clear_pointer`), so a
+        close whose commit fails leaves the banner of the still-active run it
+        failed to finish.
+        """
+        conn.execute(
+            "UPDATE runs SET status = ?, updated_at = ? WHERE run_id = ?",
+            (RunStatus.COMPLETED.value, at, run_id),
+        )
+
+    def _clear_pointer(self, run_id: str) -> None:
+        """Clear the SessionStart resume pointer once a close has committed.
+
+        Runs only after the ``RUN_COMPLETED`` append committed successfully, so
+        a close that cannot commit cannot take the banner down with it: the run
+        it describes is still active and a fresh session must still be offered
+        it. Called outside any transaction, so the lazy import has the same
+        circular-import reason as ``compact``'s: the checkpoint layer imports
+        this one. A pointer naming another run is left alone, and missing,
+        unreadable, or unremovable files are not errors, so this cannot turn a
+        close that already committed into a reported failure.
+        """
+        from continuum.checkpoint.manager import clear_resume_pointer
+
+        clear_resume_pointer(run_id)
 
     def append_sealed(self, event: Event) -> Event:
         """Store a pre-sealed event as-is, preserving its chain."""
@@ -507,7 +597,20 @@ class SQLiteStorage(Storage):
                 raise CorruptedRecord(
                     f"run {event.run_id!r} seq {event.sequence}: hash does not match content"
                 )
-            self._insert_event(conn, event)
+            self._insert_event(
+                conn,
+                event,
+                raw_payload=rehydrate_for_index(event.payload, storage_dir=self.storage_dir),
+            )
+            if event.type is EventType.RUN_COMPLETED:
+                # Same invariant as _append_chained: a log that holds
+                # RUN_COMPLETED describes a finished run, and that must hold for
+                # a log copied in via append_sealed (import/export, replay) as
+                # much as for one appended live. The row flip belongs in the
+                # transaction; the pointer clear follows the commit below.
+                self._complete_run(conn, event.run_id, event.timestamp.isoformat())
+        if event.type is EventType.RUN_COMPLETED:
+            self._clear_pointer(event.run_id)
         return event
 
     @staticmethod
@@ -546,7 +649,8 @@ class SQLiteStorage(Storage):
         *,
         through_sequence: int | None = None,
         environment: EnvironmentSnapshot | None = None,
-    ) -> dict[str, int]:
+        constraints_path: Path | None = None,
+    ) -> dict[str, Any]:
         """Archive the pre-anchor prefix of a run's log (issue #239).
 
         A forced anchor checkpoint first records state at the boundary (its
@@ -565,6 +669,7 @@ class SQLiteStorage(Storage):
         genesis and fork the hash chain away from the archive.
         """
         from continuum.checkpoint.manager import CheckpointManager
+        from continuum.checkpoint.policy import CheckpointTrigger
 
         lv = self.latest_version(run_id)
         head = self.last_sequence(run_id)
@@ -592,6 +697,12 @@ class SQLiteStorage(Storage):
                 manager.checkpoint(
                     run_id,
                     state=state,
+                    # The anchor seals the compacted run, not a recovery
+                    # decision: it carries no trigger=RECOVERY because
+                    # last_recovery_anchor must keep returning the true
+                    # rollback point (#1852).
+                    trigger=CheckpointTrigger.COMPACTION,
+                    reason="compaction anchor",
                     force_version=True,
                     # The anchor carries the environment the run's newest
                     # checkpoint already recorded when none is supplied
@@ -644,7 +755,14 @@ class SQLiteStorage(Storage):
                 (run_id, through),
             )
 
-        return {"archived": max(archived, 0)}
+        warnings: list[str] = []
+        try:
+            manager = CheckpointManager(self)
+            manager.reinject_constraints(run_id, constraints_path=constraints_path)
+        except Exception as exc:  # compaction already committed
+            warnings.append(f"constraint re-injection: {exc}")
+
+        return {"archived": max(archived, 0), **({"warnings": warnings} if warnings else {})}
 
     def read_archived_events(
         self,
@@ -685,6 +803,49 @@ class SQLiteStorage(Storage):
                 f"action index row for key {key[:12]}... failed to load: {exc}"
             ) from exc
 
+    def enumerate_tenant_memory(
+        self, tenant: str, *, run_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Indexed enumeration of a tenant's memory writes (issue #1417).
+
+        Ranged over the ``rendered_key`` index instead of folding every run's
+        log, so a right-to-erasure audit is a seek per memory prefix rather
+        than a scan of all recorded history. Tenant is a fixed segment of the
+        rendered identity, so the prefix scan narrows to memory rows and the
+        tenant match is decided in Python where the two key shapes differ.
+        """
+        from continuum.gate import MEMORY_KEY_PREFIXES, split_memory_key
+
+        hits: list[dict[str, Any]] = []
+        with self._read() as conn:
+            for prefix in MEMORY_KEY_PREFIXES:
+                query = (
+                    "SELECT run_id, rendered_key, status FROM action_index "
+                    "WHERE rendered_key >= ? AND rendered_key < ?"
+                )
+                params: list[Any] = [prefix, prefix[:-1] + chr(ord(prefix[-1]) + 1)]
+                if run_id is not None:
+                    query += " AND run_id = ?"
+                    params.append(run_id)
+                for row in conn.execute(query, params):
+                    rendered = row["rendered_key"]
+                    if rendered is None:
+                        continue
+                    parsed = split_memory_key(rendered)
+                    if parsed is None or parsed[0] != tenant:
+                        continue
+                    hits.append(
+                        {
+                            "run_id": row["run_id"],
+                            "rendered_key": rendered,
+                            "record_key": parsed[1],
+                            "status": row["status"],
+                        }
+                    )
+        if not hits:
+            return super().enumerate_tenant_memory(tenant, run_id=run_id)
+        return hits
+
     def action_index_drift(self) -> int:
         """Count index rows that disagree with the event log. Read-only.
 
@@ -721,9 +882,17 @@ class SQLiteStorage(Storage):
             conn.execute("DELETE FROM action_index")
             conn.executemany(
                 "INSERT OR REPLACE INTO action_index(key, run_id, action_id, status, "
-                "updated_seq, action_json) VALUES (?, ?, ?, ?, ?, ?)",
+                "updated_seq, action_json, rendered_key) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 [
-                    (key, entry[1], entry[2], entry[3], seq, entry[4])
+                    (
+                        key,
+                        entry[1],
+                        entry[2],
+                        entry[3],
+                        seq,
+                        entry[4],
+                        entry[5] if len(entry) > 5 else None,
+                    )
                     for key, (entry, seq) in canonical.items()
                 ],
             )
@@ -735,7 +904,9 @@ class SQLiteStorage(Storage):
         corrections += len(set(before) - set(canonical))
         return corrections
 
-    def _canonical_index_rows(self) -> dict[str, tuple[tuple[str, str, str, str, str], int]]:
+    def _canonical_index_rows(
+        self,
+    ) -> dict[str, tuple[tuple[str, str, str, str, str, str | None], int]]:
         """Fold the log into ``{key: ((entry...), order_seq)}``, last write wins.
 
         The archive and the live log are one stream, not two segments.
@@ -759,17 +930,18 @@ class SQLiteStorage(Storage):
                 "SELECT timestamp, run_id, sequence, type, payload FROM events) "
                 "ORDER BY timestamp, run_id, sequence"
             ).fetchall()
-        canonical: dict[str, tuple[tuple[str, str, str, str, str], int]] = {}
+        canonical: dict[str, tuple[tuple[str, str, str, str, str, str | None], int]] = {}
         for row in rows:
             try:
                 payload = json.loads(row["payload"])
             except json.JSONDecodeError:
                 continue
-            if is_offload_descriptor(payload):
-                with suppress(Exception):
-                    payload = load_blob_payload(self.storage_dir, payload)
+            payload = rehydrate_for_index(payload, storage_dir=self.storage_dir)
             entry = index_entry_from_payload(EventType(row["type"]), payload)
             if entry is not None:
+                prior = canonical.get(entry[0])
+                if entry[5] is None and prior is not None and prior[0][5] is not None:
+                    entry = (*entry[:5], prior[0][5])
                 canonical[entry[0]] = (entry, index_order_for(row["timestamp"]))
         return canonical
 
@@ -812,7 +984,9 @@ class SQLiteStorage(Storage):
         except (ValidationError, json.JSONDecodeError, ValueError) as exc:
             raise CorruptedRecord(
                 f"event {row['event_id']!r} (run {row['run_id']!r}, seq {row['sequence']}) "
-                f"failed to load: {exc}"
+                f"failed to load: {exc}",
+                run_id=row["run_id"],
+                sequence=row["sequence"],
             ) from exc
 
         if rehydrate and is_offload_descriptor(raw_payload):
@@ -822,7 +996,9 @@ class SQLiteStorage(Storage):
                 effective_payload = load_blob_payload(self.storage_dir, raw_payload)
             except CorruptedRecord as exc:
                 raise CorruptedRecord(
-                    f"event sequence {seq} (run {row['run_id']!r}) missing or corrupt blob {sha256_hex!r}: {exc}"
+                    f"event sequence {seq} (run {row['run_id']!r}) missing or corrupt blob {sha256_hex!r}: {exc}",
+                    run_id=row["run_id"],
+                    sequence=seq,
                 ) from exc
         else:
             effective_payload = raw_payload
@@ -843,7 +1019,9 @@ class SQLiteStorage(Storage):
         except (ValidationError, ValueError) as exc:
             raise CorruptedRecord(
                 f"event {row['event_id']!r} (run {row['run_id']!r}, seq {row['sequence']}) "
-                f"failed to load: {exc}"
+                f"failed to load: {exc}",
+                run_id=row["run_id"],
+                sequence=row["sequence"],
             ) from exc
 
     def verify_events(self, run_id: str, *, deep: bool = False) -> IntegrityReport:
@@ -856,6 +1034,10 @@ class SQLiteStorage(Storage):
         only while its archived prefix is intact; removing the boundary
         events or editing history in the archive fails here instead of
         minting a fresh genesis out of whatever live rows survive.
+
+        ``checked`` covers every row audited, archived and live alike, and
+        ``trusted_through`` keeps a fully verified archived prefix even when a
+        live event further down the chain fails (#1814).
 
         When deep=True, also audits all referenced out-of-band blobs across
         both live and archived events.
@@ -882,10 +1064,19 @@ class SQLiteStorage(Storage):
                 is not None
             )
             if has_archive or any(r["type"] == "EVENT_LOG_ANCHORED" for r in rows):
-                archive_violations, archive_edge = self._audit_archive(conn, run_id, deep=deep)
+                archive_violations, archive_edge, archive_checked = self._audit_archive(
+                    conn, run_id, deep=deep
+                )
                 violations.extend(archive_violations)
+                checked += archive_checked
                 if archive_violations:
                     intact = False
+                elif archive_edge is not None:
+                    # The archived prefix verified in full, so it stays the
+                    # trusted prefix even when a live event later fails: the
+                    # report must describe the last verified sequence, not the
+                    # last verified live row (#1814).
+                    last_good = archive_edge[0]
 
         if archive_edge is not None:
             # The live chain must pick up exactly where the archive ends.
@@ -978,18 +1169,20 @@ class SQLiteStorage(Storage):
 
     def _audit_archive(
         self, conn: sqlite3.Connection, run_id: str, *, deep: bool = False
-    ) -> tuple[list[IntegrityViolation], tuple[int, str] | None]:
+    ) -> tuple[list[IntegrityViolation], tuple[int, str] | None, int]:
         """Deep-audit one run archived prefix (issue #239).
 
         The archive holds the run verbatim beginning, so it can be held to
         the full genesis standard: sequence 1 with no predecessor, unbroken
         sequencing and hash linkage throughout, and every stored hash equal
-        to the recomputed digest. Returns the violations found plus the
-        ``(sequence, hash)`` edge the live chain must continue from, or
-        ``None`` when nothing is archived.
+        to the recomputed digest. Returns the violations found, the
+        ``(sequence, hash)`` edge the live chain must continue from (``None``
+        when nothing is archived), and how many archived rows were audited
+        so the caller can account for them in its own tally (#1814).
         """
         violations: list[IntegrityViolation] = []
         edge: tuple[int, str] | None = None
+        checked = 0
         prev_hash: str | None = None
         expected_sequence = 1
 
@@ -997,6 +1190,7 @@ class SQLiteStorage(Storage):
             "SELECT * FROM events_archive WHERE run_id = ? ORDER BY sequence ASC", (run_id,)
         ).fetchall()
         for row in rows:
+            checked += 1
             try:
                 event = self._row_to_event(row, rehydrate=False)
             except CorruptedRecord as exc:
@@ -1064,7 +1258,7 @@ class SQLiteStorage(Storage):
             expected_sequence = event.sequence + 1
             edge = (event.sequence, event.hash) if event.hash is not None else None
 
-        return violations, edge
+        return violations, edge, checked
 
     # -- versions --------------------------------------------------------- #
 

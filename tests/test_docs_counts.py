@@ -191,6 +191,75 @@ def test_readme_module_and_file_counts_match_the_tree() -> None:
     )
 
 
+#: The module-map section's heading, in every language a README is translated
+#: into (#1702). Each README carries exactly one heading naming modules -- the
+#: section that states the figures -- so it is the trigger that separates
+#: "this file states the sentence" from "this file says nothing to check".
+_MODULE_MAP_HEADING_RES = re.compile(
+    r"^#{2,3}\s+[^\n]*(?:module|módulo|モジュール|모듈|模块)",
+    re.IGNORECASE | re.MULTILINE,
+)
+#: The module figure, same sentence in every language: `src/continuum`, then a
+#: number, then the local word for module. Spanish and Portuguese share
+#: "módulos", Japanese and Korean use the full-width separator, and Chinese
+#: suffixes the counter 个.
+_MODULE_MAP_COUNT_RES = re.compile(
+    r"`src/continuum`[,，、]\s*(\d+)\s*(?:个\s*)?(?:modules?|módulos|モジュール|모듈|模块)"
+)
+#: The test-file figure in the same sentence, in every translation.
+_TEST_FILE_COUNT_RES = re.compile(
+    r"(\d+)\s*(?:个\s*)?(?:test files|archivos de test|テストファイル|테스트 파일|arquivos de teste|测试文件)"
+)
+
+
+def _module_map_figure(path: Path, pattern: re.Pattern[str]) -> int:
+    """The single figure ``path`` states for ``pattern`` (#1702).
+
+    A file that states none is a translation whose phrasing drifted past what
+    the guard can read; a file that states two is one a reader cannot trust.
+    Either is an error, and the error names the file, because a translated
+    README that drifted silently is exactly what this check exists to catch.
+    """
+    text = path.read_text(encoding="utf-8")
+    figures = {int(m) for m in pattern.findall(text)}
+    assert figures, f"{path} states no figure the guard can read in the module-map sentence"
+    assert len(figures) == 1, f"{path} states inconsistent figures: {sorted(figures)}"
+    return figures.pop()
+
+
+def test_every_readme_module_and_file_counts_match_the_tree() -> None:
+    """Every README stating the module-map sentence agrees with the tree (#1702).
+
+    The module-map figure once drifted by 7 across five translated READMEs
+    while the guard read only README.md, so a contributor renumbering the
+    English sentence left the other five wrong and nothing failed. Now every
+    README.*.md with a module-map section is read, and each states exactly one
+    module count and one test-file count within the same tolerance the English
+    guard uses -- ambiguity is an error, never a guess between two figures.
+    """
+    live_modules = _tree_module_count()
+    live_tests = _tree_test_file_count()
+    checked = 0
+    for readme in sorted(ROOT.glob("README*.md")):
+        if not _MODULE_MAP_HEADING_RES.search(readme.read_text(encoding="utf-8")):
+            # A README without the section owes no figures.
+            continue
+        checked += 1
+        stated_modules = _module_map_figure(readme, _MODULE_MAP_COUNT_RES)
+        assert abs(live_modules - stated_modules) <= TREE_COUNT_TOLERANCE, (
+            f"{readme} says {stated_modules} modules but the tree has "
+            f"{live_modules}: the module-map sentence needs the figure "
+            "from `_tree_module_count`"
+        )
+        stated_tests = _module_map_figure(readme, _TEST_FILE_COUNT_RES)
+        assert abs(live_tests - stated_tests) <= TREE_COUNT_TOLERANCE, (
+            f"{readme} says {stated_tests} test files but the tree has "
+            f"{live_tests}: the module-map sentence needs the figure "
+            "from `_tree_test_file_count`"
+        )
+    assert checked >= 1, "no README states a module-map section; the anchor drifted"
+
+
 #: Prose forms of the fault-injection suite's size ("7-fault", "7 fault").
 #: ``faults.py`` is the ground truth and it imports nothing from ``continuum``
 #: (``dataclasses`` only), so the guard reads the corpus directly instead of
@@ -330,6 +399,32 @@ def test_landing_page_meta_cli_count_matches_the_parser() -> None:
     )
 
 
+def test_architecture_docs_cli_command_counts_match_the_parser() -> None:
+    """The architecture diagrams and HTML page pin their CLI counts to the parser (#1386)."""
+    expected = _cli_subcommand_count()
+
+    arch_md = ROOT / "docs" / "diagrams" / "architecture.md"
+    if arch_md.exists():
+        text = arch_md.read_text(encoding="utf-8")
+        matches = re.findall(r"CLI,\s*(\d+)\s*commands", text)
+        matches += re.findall(r"\|\s*CLI commands\s*\|\s*(\d+)\s*\|", text)
+        for count_str in matches:
+            assert int(count_str) == expected, (
+                f"{arch_md.name} states {count_str} CLI commands, but build_parser() "
+                f"registers {expected}"
+            )
+
+    arch_html = ROOT / "docs" / "architecture.html"
+    if arch_html.exists():
+        text = arch_html.read_text(encoding="utf-8")
+        matches = re.findall(r"CLI\s*-\s*(\d+)\s*commands", text)
+        for count_str in matches:
+            assert int(count_str) == expected, (
+                f"{arch_html.name} states {count_str} CLI commands, but build_parser() "
+                f"registers {expected}"
+            )
+
+
 def test_documented_counts_agree() -> None:
     stated: dict[str, int] = {}
     for f in COUNTED_FILES:
@@ -439,6 +534,129 @@ def test_documented_extras_exist_in_pyproject() -> None:
                     )
 
 
+def _check_pyproject_line_references(path: Path, pyproject_lines: list[str]) -> int:
+    """Assert all ``pyproject.toml:NN`` references in ``path`` resolve correctly (#1701)."""
+    ref_pattern = re.compile(r"`pyproject\.toml:(\d+)(?:-(\d+))?`")
+    extra_pattern = re.compile(r"\[([\w-]+)\]")
+
+    checked = 0
+    for line_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        matches = list(ref_pattern.finditer(line))
+        if not matches:
+            continue
+
+        for match in matches:
+            checked += 1
+            target_line_num = int(match.group(1))
+            end_line_group = match.group(2)
+            assert 1 <= target_line_num <= len(pyproject_lines), (
+                f"{path.name}:{line_no} cites pyproject.toml:{target_line_num}, "
+                f"which is outside the file (1-{len(pyproject_lines)})"
+            )
+            if end_line_group is not None:
+                end_line_num = int(end_line_group)
+                assert target_line_num <= end_line_num <= len(pyproject_lines), (
+                    f"{path.name}:{line_no} cites pyproject.toml range {target_line_num}-{end_line_num}, "
+                    f"which is reversed or outside the file (1-{len(pyproject_lines)})"
+                )
+
+            actual_line = pyproject_lines[target_line_num - 1]
+
+            if "core" in line.lower() and "dependencies" in line.lower():
+                assert "dependencies = [" in actual_line or "pydantic" in actual_line, (
+                    f"{path.name}:{line_no} cites pyproject.toml:{target_line_num} "
+                    f"for core dependencies, but that line holds: {actual_line!r}"
+                )
+            elif "optional extra" in line.lower() or "optional-dependencies" in line.lower():
+                assert (
+                    "[project.optional-dependencies]" in actual_line
+                    or "dependencies = [" in actual_line
+                ), (
+                    f"{path.name}:{line_no} cites pyproject.toml:{target_line_num} "
+                    f"for optional extras, but that line holds: {actual_line!r}"
+                )
+            else:
+                extra_match = extra_pattern.search(line)
+                if extra_match:
+                    extra = extra_match.group(1)
+                    assert actual_line.strip().startswith(f"{extra} ="), (
+                        f"{path.name}:{line_no} cites pyproject.toml:{target_line_num} "
+                        f"for [{extra}], but that line holds: {actual_line!r}"
+                    )
+    return checked
+
+
+def test_documented_pyproject_line_references_resolve() -> None:
+    """Documented pyproject.toml:NN references resolve to the right declaration (#1701).
+
+    Several docs cite a specific line in pyproject.toml (e.g. pyproject.toml:30
+    for core dependencies, or pyproject.toml:58 for the mcp extra). Line
+    numbers drift when dependencies or comments are added to pyproject.toml,
+    leaving documentation pointing at comment lines or wrong extras.
+
+    This guard resolves each cited line number and asserts that it declares
+    the cited dependency (or dependencies = [ for the core one). When an
+    extra moves, the cited line number must be updated to match.
+    """
+    pyproject_lines = (ROOT / "pyproject.toml").read_text(encoding="utf-8").splitlines()
+
+    scanned = [
+        ROOT / "README.md",
+        *sorted(ROOT.joinpath("docs").rglob("*.md")),
+        *sorted(ROOT.joinpath("references").rglob("*.md")),
+    ]
+
+    total_refs = sum(_check_pyproject_line_references(path, pyproject_lines) for path in scanned)
+    assert total_refs > 0, "No pyproject.toml:NN references found to guard"
+
+
+def test_documented_pyproject_line_references_resolve_failures(tmp_path: Path) -> None:
+    """Out-of-bounds or misaligned pyproject.toml references fail with descriptive messages (#1701)."""
+    synthetic_toml = [
+        "# comment 1",
+        'dependencies = ["pydantic>=2.7"]',
+        "[project.optional-dependencies]",
+        "# comment 4",
+        'mcp = ["mcp>=2.0"]',
+        'browser = ["playwright>=1.40"]',
+    ]
+
+    # Out of bounds line number
+    oob = tmp_path / "oob.md"
+    oob.write_text("`pyproject.toml:9999` (`[mcp]`)", encoding="utf-8")
+    with pytest.raises(
+        AssertionError, match="oob.md:1 cites pyproject.toml:9999, which is outside the file"
+    ):
+        _check_pyproject_line_references(oob, synthetic_toml)
+
+    # Reversed or out of bounds range
+    rev = tmp_path / "rev.md"
+    rev.write_text("`pyproject.toml:5-2` (`[mcp]`)", encoding="utf-8")
+    with pytest.raises(
+        AssertionError,
+        match="rev.md:1 cites pyproject.toml range 5-2, which is reversed or outside",
+    ):
+        _check_pyproject_line_references(rev, synthetic_toml)
+
+    # Pointing at a comment line
+    comment = tmp_path / "comment.md"
+    comment.write_text("`pyproject.toml:4` (`[mcp]`)", encoding="utf-8")
+    with pytest.raises(
+        AssertionError,
+        match=r"comment.md:1 cites pyproject.toml:4 for \[mcp\], but that line holds: '# comment 4'",
+    ):
+        _check_pyproject_line_references(comment, synthetic_toml)
+
+    # Pointing at the wrong extra declaration
+    wrong = tmp_path / "wrong.md"
+    wrong.write_text("`pyproject.toml:6` (`[mcp]`)", encoding="utf-8")
+    with pytest.raises(
+        AssertionError,
+        match=r"wrong.md:1 cites pyproject.toml:6 for \[mcp\], but that line holds: 'browser =",
+    ):
+        _check_pyproject_line_references(wrong, synthetic_toml)
+
+
 def _tree_counts() -> tuple[int, int]:
     """Modules and test files, counted the way README.md states them.
 
@@ -475,3 +693,57 @@ def test_readme_module_and_test_file_counts_match_tree() -> None:
     assert abs(live_tests - documented_tests) <= TREE_COUNT_TOLERANCE, (
         f"README says {documented_tests} test files but tests/ carries {live_tests}"
     )
+
+    arch_html = ROOT / "docs" / "architecture.html"
+    if arch_html.exists():
+        arch_text = arch_html.read_text(encoding="utf-8")
+        m_match = re.search(r"<b>(\d+)</b>\s+modules", arch_text)
+        t_match = re.search(r"<b>(\d+)</b>\s+test files", arch_text)
+        if m_match and t_match:
+            arch_modules, arch_tests = int(m_match.group(1)), int(t_match.group(1))
+            assert abs(live_modules - arch_modules) <= TREE_COUNT_TOLERANCE, (
+                f"docs/architecture.html says {arch_modules} modules but src/continuum carries {live_modules}"
+            )
+            assert abs(live_tests - arch_tests) <= TREE_COUNT_TOLERANCE, (
+                f"docs/architecture.html says {arch_tests} test files but tests/ carries {live_tests}"
+            )
+
+
+def test_pyproject_line_references_in_docs() -> None:
+    """Verify pyproject.toml:NN references in docs point to valid dependency lines.
+
+    Design note: These are line numbers, and any added extra shifts them.
+    When pyproject.toml changes, references in docs must be updated.
+    """
+    import re
+
+    root_dir = Path(__file__).resolve().parents[1]
+    pyproject_path = root_dir / "pyproject.toml"
+    assert pyproject_path.exists(), "pyproject.toml not found"
+
+    pyproject_lines = [""] + pyproject_path.read_text(encoding="utf-8").splitlines()
+    ref_pattern = re.compile(r"pyproject\.toml:(\d+)")
+
+    docs_dir = root_dir / "references"
+    if not docs_dir.exists():
+        docs_dir = root_dir
+
+    for doc_path in docs_dir.glob("**/*.md"):
+        doc_lines = doc_path.read_text(encoding="utf-8").splitlines()
+        for doc_line_no, line_str in enumerate(doc_lines, start=1):
+            matches = ref_pattern.findall(line_str)
+            for line_ref in matches:
+                target_line_no = int(line_ref)
+                assert target_line_no < len(pyproject_lines), (
+                    f"Invalid line number {target_line_no} in {doc_path}:{doc_line_no}"
+                )
+
+                actual_content = pyproject_lines[target_line_no].strip()
+                is_valid = bool(actual_content) and not actual_content.startswith("#")
+
+                assert is_valid, (
+                    f"\n[STALE REFERENCE DETECTED]\n"
+                    f"Doc: {doc_path.name}:{doc_line_no}\n"
+                    f"Points to: pyproject.toml:{target_line_no}\n"
+                    f"Actual line content: '{actual_content}'"
+                )

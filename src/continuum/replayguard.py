@@ -75,6 +75,62 @@ class GuardDecision:
     kind: GuardKind
     reason: str
     key: str | None = None
+    matched_by_similarity: bool = False
+    """Set when the verdict answered from a prior claim a semantic backend
+    matched rather than the call's own exact key (issue #1029). Lets a renderer
+    explain that the keys differ, which is otherwise indistinguishable from an
+    exact duplicate."""
+
+
+def _similar_action(
+    *,
+    action_type: str,
+    rendered_key: str,
+    arguments: Mapping[str, Any],
+    actions_by_key: Mapping[str, Any],
+    similarity: Any,
+    run_id: str,
+) -> tuple[str, Any] | None:
+    """Find a prior action a semantic backend scores as the same intent (issue #1029).
+
+    Returns ``(ledger_key, action)`` for the best same-type match above the
+    replay threshold, else ``None``. Only a ``replay``-grade match is adopted: a
+    ``fork`` score is deliberately divergent work, so leaving it to the normal
+    unclaimed path keeps the fork-detection surface and its approval hint intact.
+    """
+    from continuum.replay_similarity import classify_call
+
+    prior_view = {
+        ledger_key: {
+            "action_type": prior.action_type,
+            "status": prior.status.value,
+            "arguments": dict(prior.arguments or {}),
+        }
+        for ledger_key, prior in actions_by_key.items()
+    }
+    try:
+        classification, match = classify_call(
+            new_key=rendered_key,
+            new_args=dict(arguments),
+            action_type=action_type,
+            prior_actions=prior_view,
+            config=similarity,
+            run_id=run_id,
+        )
+    except Exception:
+        # Fail-closed: the semantic scan only augments the exact lookup, so a
+        # scan that cannot run must not upgrade a denial into an allow. The
+        # unclaimed verdict the exact miss already returns is the safe answer.
+        return None
+    if classification != "replay" or not isinstance(match, Mapping):
+        return None
+    ledger_key = match.get("__ledger_key__")
+    if not isinstance(ledger_key, str):
+        return None
+    action = actions_by_key.get(ledger_key)
+    if action is None or action.action_type != action_type:
+        return None
+    return ledger_key, action
 
 
 def evaluate(
@@ -83,38 +139,83 @@ def evaluate(
     rendered_key: str,
     run_id: str,
     actions_by_key: Mapping[str, Any],
+    similarity: Any | None = None,
+    arguments: Mapping[str, Any] | None = None,
 ) -> GuardDecision:
-    """Classify one intended side effect against the folded ledger."""
+    """Classify one intended side effect against the folded ledger.
+
+    ``similarity`` opts a call into semantic matching (issue #1029): when the
+    exact idempotency key misses, a fuzzy or embedding backend may still
+    recognise a paraphrase of prior work and answer from it. It defaults to
+    ``exact``-only, so a caller that does not configure it gets unchanged
+    behaviour, and a configured scan that fails never turns a denial into an
+    allow.
+    """
     from continuum.actions.idempotency import idempotency_key
     from continuum.models import ActionStatus
+    from continuum.replay_similarity import SimilarityKind
 
     key = str(idempotency_key(action_type, None, scope=run_id, key=rendered_key))
     action = actions_by_key.get(key)
+    matched_by_similarity = False
+
+    if (
+        action is None
+        and similarity is not None
+        and getattr(similarity, "kind", None) is not SimilarityKind.EXACT
+        and arguments is not None
+    ):
+        matched = _similar_action(
+            action_type=action_type,
+            rendered_key=rendered_key,
+            arguments=arguments,
+            actions_by_key=actions_by_key,
+            similarity=similarity,
+            run_id=run_id,
+        )
+        if matched is not None:
+            action = matched[1]
+            key = matched[0]
+            matched_by_similarity = True
+
     if action is None or action.action_type != action_type:
         return GuardDecision(
             GuardKind.DENY_UNCLAIMED,
             f"{action_type!r} {rendered_key!r} has no ledger claim",
             key=key,
         )
+    note = ""
+    if matched_by_similarity and similarity is not None:
+        note = f" (matched by {similarity.kind.value} similarity to a prior call)"
+
+    def _decision(kind: GuardKind, reason: str) -> GuardDecision:
+        return GuardDecision(kind, reason, key=key, matched_by_similarity=matched_by_similarity)
+
     status = action.status
     if status is ActionStatus.STARTED:
-        return GuardDecision(GuardKind.ALLOW, "live claim", key=key)
+        if matched_by_similarity:
+            # A paraphrase of in-flight work is not this call's claim; letting it
+            # through would fire the side effect a second time concurrently.
+            return _decision(
+                GuardKind.BLOCK_UNCERTAIN,
+                f"{action_type!r} {rendered_key!r} resembles an in-flight claim{note}; "
+                "wait for it to settle or claim this call explicitly",
+            )
+        return _decision(GuardKind.ALLOW, f"live claim{note}")
     if status is ActionStatus.COMPLETED:
-        return GuardDecision(
+        return _decision(
             GuardKind.SKIP_DUPLICATE,
-            f"{action_type!r} {rendered_key!r} already completed",
-            key=key,
+            f"{action_type!r} {rendered_key!r} already completed{note}",
         )
     if status is ActionStatus.UNKNOWN:
-        return GuardDecision(
+        return _decision(
             GuardKind.BLOCK_UNCERTAIN,
-            f"{action_type!r} {rendered_key!r} has an unknown outcome; reconcile first",
-            key=key,
+            f"{action_type!r} {rendered_key!r} has an unknown outcome; reconcile first{note}",
         )
-    return GuardDecision(
+    return _decision(
         GuardKind.DENY_RECLAIM,
         f"previous attempt of {action_type!r} {rendered_key!r} is closed "
-        f"({status.value}); claim again before retrying",
+        f"({status.value}); claim again before retrying{note}",
     )
 
 
@@ -175,6 +276,8 @@ def protected_call(
     fn: Callable[..., Any],
     args: tuple[Any, ...] | None = None,
     kwargs: dict[str, Any] | None = None,
+    arguments: Mapping[str, Any] | None = None,
+    similarity: Any | None = None,
 ) -> tuple[GuardKind, Any]:
     """Execute ``fn`` under a claim keyed by ``key``, with memoisation.
 
@@ -182,6 +285,14 @@ def protected_call(
     dict-shaped result is journaled; a later identical call returns
     (SKIP_DUPLICATE, prior_result) without executing. Uncertain or unclaimed
     states raise ReplayBlocked rather than guessing.
+
+    ``arguments`` are the call's own arguments (issue #2031): they are
+    recorded on the claim, so the ledger row a protected call opens carries
+    the same shape of evidence the intercept path records, and the consumers
+    that read ``action.arguments`` (semantic replay matching #1029, fork
+    detection #259) see the work instead of an empty row. ``similarity`` opts
+    the call into that semantic matching. Both default to leaving the
+    behaviour of a caller that supplies neither unchanged.
     """
     from continuum.actions import ActionLedger
 
@@ -191,13 +302,18 @@ def protected_call(
         rendered_key=key,
         run_id=run_id,
         actions_by_key=actions,
+        similarity=similarity,
+        arguments=arguments,
     )
     ledger = ActionLedger(storage, run_id)
 
     # Open a slot on first sight (graph nodes are their own claim point);
     # reuse the live slot when a previous attempt was interrupted mid-call.
+    # The claim carries the call's arguments so the row it opens records the
+    # work it stands for (issue #2031); the explicit key stays the identity,
+    # exactly as for an intercept-path claim.
     if decision.kind is GuardKind.DENY_UNCLAIMED:
-        outcome = ledger.claim(action_type, {}, key=key)
+        outcome = ledger.claim(action_type, dict(arguments or {}), key=key)
         key_to_use: str = outcome.key
     else:
         assert decision.key is not None, decision
@@ -258,6 +374,7 @@ def langgraph_protected_node(
     *,
     action_type: str | None = None,
     key_fields: list[str] | None = None,
+    similarity: Any | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorate a LangGraph node so it executes at most once per identity.
 
@@ -265,6 +382,11 @@ def langgraph_protected_node(
     the JSON-serialisable subset of its input state. On replay after an
     interrupt/crash, a completed node is skipped and its journalled result is
     returned to the graph instead of re-firing the node's side effects.
+
+    The claim records the state fields the identity is derived from as its
+    arguments (issue #2031), so a protected node's ledger row carries the
+    input it acted on. ``similarity`` opts the node into semantic replay
+    matching (#1029) the way a configured tool is opted in at the gate.
     """
     import hashlib
 
@@ -272,22 +394,31 @@ def langgraph_protected_node(
         """Wrap a node function with identity calculation and replay protection."""
         node_name = getattr(fn, "__name__", "node")
 
+        def node_basis(state: dict[str, Any]) -> dict[str, Any]:
+            """The state fields this node's identity is derived from.
+
+            What the identity hash covers is also what the claim records as
+            its arguments (issue #2031): the row a protected node opens has to
+            describe the input it acted on, or the readers that consume
+            ``action.arguments`` (semantic replay #1029, fork detection #259)
+            see an empty row for every node claim.
+            """
+            if key_fields:
+                return {k: state.get(k) for k in key_fields}
+            # The whole state is the identity, not just its scalar fields.
+            # Filtering to str/int/float/bool silently dropped list/dict
+            # values, so two invocations differing only in a non-scalar
+            # field (the common LangGraph case, e.g. ``{"messages": [...]}``,
+            # which has no scalar fields at all) hashed to the same key and
+            # every call after the first was skipped as a duplicate --
+            # memoised output returned in place of a genuine execution.
+            # ``json.dumps(..., default=str)`` already serialises non-scalars
+            # deterministically, so include them.
+            return dict(sorted(state.items()))
+
         def identity(state: dict[str, Any]) -> str:
             """Compute a stable idempotency key for node execution from state."""
-            if key_fields:
-                basis = {k: state.get(k) for k in key_fields}
-            else:
-                # The whole state is the identity, not just its scalar fields.
-                # Filtering to str/int/float/bool silently dropped list/dict
-                # values, so two invocations differing only in a non-scalar
-                # field (the common LangGraph case, e.g. ``{"messages": [...]}``,
-                # which has no scalar fields at all) hashed to the same key and
-                # every call after the first was skipped as a duplicate --
-                # memoised output returned in place of a genuine execution.
-                # ``json.dumps(..., default=str)`` already serialises non-scalars
-                # deterministically, so include them.
-                basis = dict(sorted(state.items()))
-            blob = json.dumps(basis, sort_keys=True, default=str)
+            blob = json.dumps(node_basis(state), sort_keys=True, default=str)
             digest = hashlib.sha256(blob.encode()).hexdigest()[:16]
             return f"node:{node_name}:{digest}"
 
@@ -299,6 +430,8 @@ def langgraph_protected_node(
                 action_type=action_type or f"node.{node_name}",
                 key=identity(state),
                 fn=lambda: fn(state),
+                arguments=node_basis(state),
+                similarity=similarity,
             )
             if kind is GuardKind.SKIP_DUPLICATE:
                 marker = {"replayed": True}

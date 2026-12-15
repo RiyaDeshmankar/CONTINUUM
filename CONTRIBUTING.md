@@ -10,6 +10,123 @@ is the orientation guide: where the architecture north star lives, what `STATUS.
 
 ---
 
+## Table of Contents
+
+- [A Good First Issue Is the Right Place to Start](#a-good-first-issue-is-the-right-place-to-start)
+- [Labels Worth Knowing](#labels-worth-knowing)
+- [Prerequisites](#prerequisites)
+- [Setup](#setup)
+- [Running the Tests](#running-the-tests)
+- [Troubleshooting](#troubleshooting)
+- [Linting & Type-Checking](#linting--type-checking)
+- [Project Structure](#project-structure)
+- [Design Principles](#design-principles)
+- [Versioning](#versioning)
+- [Submitting a Pull Request](#submitting-a-pull-request)
+- [Code of Conduct](#code-of-conduct)
+
+---
+
+## A Good First Issue Is the Right Place to Start
+
+If you are new to CONTINUUM, the best place to start is the tracking issue
+[#1661](https://github.com/Cyrax321/CONTINUUM/issues/1661). It gathers verified,
+scoped tasks across documentation, missing test coverage, and packaging. Each
+task names the exact file it touches so you never need to guess where to make
+changes.
+
+Here is what is expected of a first pull request:
+
+- **One issue per PR.** Do not bundle multiple issues or tasks into one PR.
+- **Match the surrounding style.** Follow the existing formatting, naming, and
+  code structure in the files you edit.
+- **Run the test file you touched.** Execute `pytest tests/<your_test_file>.py -q`
+  and confirm `ruff check` passes before opening your PR.
+- **Comment if you get stuck.** If a test fails, instructions are unclear, or
+  you encounter unexpected behavior, leave a comment on the issue describing
+  where you are blocked. Asking a question is a valuable contribution.
+
+To get started today, open [#1661](https://github.com/Cyrax321/CONTINUUM/issues/1661),
+choose an unclaimed task, leave a comment stating you would like to work on it,
+and follow the [Setup](#setup) section below.
+
+---
+
+## Labels Worth Knowing
+
+Issue labels identify where help is needed and how tasks are scoped:
+
+| Label | Description |
+|---|---|
+| `good first issue` | Well-scoped entry-level tasks that name the exact files to modify. |
+| `help wanted` | Open contributor items where community assistance is actively sought. |
+| `hacktoberfest` | Issues participating in Hacktoberfest. Help is wanted on all of them. |
+| `documentation` | Guides, API reference pages, translated READMEs, and doc links. |
+| `tests` | Unit tests, regression tests, and coverage for untested modules. |
+| `bug` | Confirmed behavioral bugs, regressions, or incorrect error handling. |
+
+Issues participating in Hacktoberfest carry both the `hacktoberfest` and
+`help wanted` labels. You can filter the issue tracker by the
+[`good first issue`](https://github.com/Cyrax321/CONTINUUM/labels/good%20first%20issue)
+or [`hacktoberfest`](https://github.com/Cyrax321/CONTINUUM/labels/hacktoberfest)
+labels today to find an unassigned issue and begin contributing.
+
+---
+
+## Where to start: good first issues
+
+If this is your first contribution, start with a
+[good first issue](https://github.com/Cyrax321/CONTINUUM/issues?q=label%3A%22good+first+issue%22+is%3Aopen).
+The [tracking issue](https://github.com/Cyrax321/CONTINUUM/issues/1661) lists the
+current batch. Every entry on it names the exact file it touches and was verified
+against `main`, so you can tell before reading any code whether a task is yours.
+
+A first PR is expected to:
+
+- fix **one issue per PR**. Do not bundle several first issues into a single PR.
+- match the surrounding style. For a test task that means reading the nearest
+  existing test file first, and for a docs task, the section being extended.
+- run the check the issue names: `pytest tests/<your_file>.py -q` for a test
+  task, `ruff check <changed paths>` for any task.
+- comment on the issue if you get stuck. A stuck comment with a real question is
+  a useful contribution, not a failure.
+
+Comment `I would like to work on this` on the issue you pick, so two people do
+not fix the same thing, and open a draft PR early. A claim with no update for
+7 days is released with a maintainer comment, so the issue can be picked up
+by someone else; reclaiming later is fine. Please hold up to five active
+claims at a time, then claim more tasks as yours land.
+
+First feedback on a first-time PR lands within 48 hours. If you are past
+that with no response, comment on your PR to nudge, or ask in
+[GitHub Discussions](https://github.com/Under-Research-Labs/CONTINUUM/discussions).
+
+---
+
+## Labels worth knowing
+
+| Label | What it means |
+|-------|---------------|
+| `good first issue` | A scoped task verified against `main`. The place to start. |
+| `help wanted` | The maintainers want outside help on this issue. |
+| `hacktoberfest` | Eligible for Hacktoberfest. Filter the tracker by this label in October. |
+| `hacktoberfest-accepted` | Maintainer-accepted for Hacktoberfest; applied to every open `good first issue` and `help wanted` issue. |
+| `documentation` | Docs work. Also applied to PRs that touch `docs/` or any `*.md` file. |
+| `tests` | Test suite work. Also applied to PRs that touch `tests/`. |
+| `bug` | Something is broken and needs fixing. |
+
+`good first issue`, `help wanted`, `hacktoberfest`, and `bug` are applied to
+issues by hand. The area labels, including `documentation` and `tests`, are
+applied to PRs by `.github/labeler.yml` from the paths a PR touches, so your PR
+labels itself. Help is wanted on every `hacktoberfest` issue, and each one also
+carries `good first issue`, so that filter alone finds the work.
+
+A concrete thing you can do today: open the
+[issue tracker](https://github.com/Cyrax321/CONTINUUM/issues), filter by
+`good first issue`, and pick one whose "Where" names a file you can open.
+
+---
+
 ## Prerequisites
 
 - Python **3.11+** (3.12 recommended for development)
@@ -45,6 +162,13 @@ pip install -e ".[browser]"     # BrowserAdapter; run playwright install chromiu
 pip install -e ".[kubernetes]"  # KubernetesAdapter; kubectl and a cluster are external
 ```
 
+For CI-equivalent test coverage, also install the `otel` extra
+(`pip install -e ".[dev,otel]"`): the CI test job installs `[dev,otel]`
+(see `.github/workflows/ci.yml`), while a dev-only install has no
+`opentelemetry-sdk`, so `tests/test_otel_span_processor.py` is skipped
+wholesale by `pytest.importorskip` and a local full-suite run is not the
+same result set CI runs.
+
 On **Windows PowerShell**, use the same steps with these commands instead:
 
 ```powershell
@@ -70,18 +194,38 @@ Local CONTINUUM data lives in `.continuum/` (budgets, local `*.db` files). It is
 ## Running the Tests
 
 ```bash
-# All tests (with coverage)
+# All tests
 pytest
+
+# All tests in parallel (pytest-xdist, from the dev extra). This is the
+# command CI runs and the fast way to run the full suite locally: a serial
+# full run takes roughly 9 minutes on an M-series Mac. For CI-equivalent
+# coverage install .[dev,otel] first (see Setup): with only the dev extra
+# the OTel span-processor tests skip.
+pytest -n auto --tb=short -q
 
 # Skip coverage, faster feedback loop
 pytest --no-cov --tb=short
 
-# A specific test file
+# A specific test file (serial; worker startup is not worth it for one file)
 pytest tests/test_events.py -v
 
 # Property-based tests (hypothesis) - slow, good before PRs
 pytest tests/test_hashing.py tests/test_models.py -v
 ```
+
+Serial stays the default on purpose: `addopts` in `pyproject.toml` carries no
+worker count, so a plain `pytest` runs in one process, in collection order.
+That keeps output deterministic, makes a single failing test reproduce exactly
+when you rerun it, and avoids paying worker startup on one-file runs. With
+`-n auto`, xdist spreads tests over one worker per CPU core, so execution and
+reported order vary between runs and the summary is grouped by worker: a
+failure you only see in a parallel run should be rerun serially (the single
+test or file) before you debug it. On a machine with few cores `-n auto` gains
+little, and you can cap it instead, for example `-n 2`. The parallel run is
+CI-equivalent only with the `otel` extra installed (`.[dev,otel]`, see
+[Setup](#setup)); a dev-only install skips
+`tests/test_otel_span_processor.py`, which CI runs.
 
 ### Documentation guards
 
@@ -122,13 +266,13 @@ root.
 
 ```bash
 # Lint with ruff
-ruff check src/ tests/ examples/ scripts/ demo-run/
+ruff check src/ tests/ examples/ scripts/ demo-run/ benchmarks/
 
 # Auto-fix safe issues
-ruff check --fix src/ tests/ examples/ scripts/ demo-run/
+ruff check --fix src/ tests/ examples/ scripts/ demo-run/ benchmarks/
 
 # Format check
-ruff format --check src/ tests/ examples/ scripts/ demo-run/
+ruff format --check src/ tests/ examples/ scripts/ demo-run/ benchmarks/
 
 # Type-check with mypy (strict mode)
 mypy src/continuum
@@ -149,19 +293,19 @@ pre-commit install
 `.pre-commit-config.yaml` is committed at the repo root, so there is nothing to
 write yourself. It runs the same two ruff steps as the CI `Lint & Type-check`
 job, pinned to the same ruff version as the `dev` extra in `pyproject.toml` and
-scoped to the same five directories CI lints (`src/`, `tests/`, `examples/`,
-`scripts/`, `demo-run/`):
+scoped to the same six directories CI lints (`src/`, `tests/`, `examples/`,
+`scripts/`, `demo-run/`, `benchmarks/`):
 
 ```yaml
 repos:
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.16.10
+    rev: v0.17.3
     hooks:
       - id: ruff-check
         args: [--fix]
-        files: ^(src|tests|examples|scripts|demo-run)/
+        files: ^(src|tests|examples|scripts|demo-run|benchmarks)/
       - id: ruff-format
-        files: ^(src|tests|examples|scripts|demo-run)/
+        files: ^(src|tests|examples|scripts|demo-run|benchmarks)/
 ```
 
 Now `ruff check --fix` and `ruff format` run automatically on every `git commit`.
@@ -262,7 +406,11 @@ citation file a release behind.
 1. Create a feature branch: `git checkout -b feat/my-feature`
 2. Write tests for your change.
 3. Run `pytest` and `ruff check` and `mypy` - all must pass.
-4. Update `CHANGELOG.md` under the `Unreleased` section.
+4. Add a changelog fragment at `changelog.d/<issue-number>.md` (one bullet
+   in the style of recent `CHANGELOG.md` entries). Do not edit
+   `CHANGELOG.md` itself: a shared insert point there conflicts on every
+   multi-PR batch, while fragments merge cleanly and are assembled into
+   `CHANGELOG.md` at release time.
 5. Open a PR against `main`.
 
 ---

@@ -42,6 +42,7 @@ def resolve_compaction_bound(
     # Local import: checkpoint.manager imports storage, so a module-level
     # import here would cycle.
     from continuum.checkpoint.manager import CheckpointManager
+    from continuum.checkpoint.policy import CheckpointTrigger
 
     lv = storage.latest_version(run_id)
     head = storage.last_sequence(run_id)
@@ -58,6 +59,11 @@ def resolve_compaction_bound(
             manager.checkpoint(
                 run_id,
                 state=state,
+                # The anchor seals the compacted run, not a recovery decision:
+                # it carries no trigger=RECOVERY because last_recovery_anchor
+                # must keep returning the true rollback point (#1852).
+                trigger=CheckpointTrigger.COMPACTION,
+                reason="compaction anchor",
                 force_version=True,
                 environment=storage._anchor_environment(run_id, environment),
             )

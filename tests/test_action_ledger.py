@@ -1677,3 +1677,104 @@ def test_a_terminal_foreign_record_does_not_bypass_the_drift_fallback(
     replay = local.claim("send.invoice", drifted, scoped_to_run=False)
     assert not replay.fresh, "the completed effect must not be re-performed"
     assert replay.external_id == "EXT-9"
+
+
+def test_folded_action_cache_invalidates_when_another_writer_appends(
+    store: SQLiteStorage,
+) -> None:
+    """A process-local ActionLedger must not serve stale folded cache when another writer advances."""
+    writer1 = ActionLedger(store, "run_1")
+    writer2 = ActionLedger(store, "run_1")
+
+    # writer1 reads and populates its in-memory cache
+    outcome1 = writer1.claim("github.create_issue", {"title": "Issue 1"})
+    assert outcome1.fresh
+    writer1.complete(outcome1.key, external_id="101")
+    assert writer1.get(outcome1.key).status is ActionStatus.COMPLETED
+
+    # writer2 records an independent action on the same run
+    outcome2 = writer2.claim("github.create_issue", {"title": "Issue 2"})
+    assert outcome2.fresh
+    writer2.complete(outcome2.key, external_id="102")
+
+    # writer1 must see the new action despite its populated folded cache
+    action2 = writer1.get(outcome2.key)
+    assert action2.status is ActionStatus.COMPLETED
+    assert action2.external_id == "102"
+
+
+def test_folded_action_cache_invalidates_on_non_contiguous_record(
+    store: SQLiteStorage,
+) -> None:
+    """When another writer advanced the log, an append on writer1 drops cache if non-contiguous."""
+    writer1 = ActionLedger(store, "run_1")
+
+    outcome1 = writer1.claim("github.create_issue", {"title": "Issue A"})
+    writer1.complete(outcome1.key, external_id="101")
+    assert writer1.get(outcome1.key) is not None
+    assert writer1._folded_cache is not None
+
+    # An intervening event is appended to the stream
+    store.append_event("run_1", EventType.DECISION_CREATED, {"name": "intervening"})
+
+    # writer1 records an action without a preceding _replay
+    act = Action(
+        run_id="run_1",
+        action_id="a_intervene",
+        action_type="test",
+        arguments={"x": 2},
+        status=ActionStatus.STARTED,
+    )
+    writer1._record("k_intervene", act)
+    assert writer1._folded_cache is None
+    # Subsequent read re-folds all records cleanly
+    assert writer1.get("k_intervene") is not None
+
+
+def test_fold_action_events_never_demotes_completed_action() -> None:
+    """A trailing STARTED or UNKNOWN snapshot must not demote COMPLETED (#1972)."""
+    from types import SimpleNamespace
+
+    from continuum.actions.ledger import fold_action_events
+
+    completed = Action(
+        run_id="run_1",
+        action_id="a_1",
+        action_type="payment.charge",
+        arguments={"amount": 500},
+        status=ActionStatus.COMPLETED,
+        external_id="tx-1",
+    )
+    trailing_unknown = completed.model_copy(
+        update={"status": ActionStatus.UNKNOWN, "side_effect_uncertain": True}
+    )
+    trailing_started = completed.model_copy(update={"status": ActionStatus.STARTED})
+    compensated = completed.model_copy(update={"status": ActionStatus.COMPENSATED})
+
+    events = [
+        SimpleNamespace(
+            type=EventType.ACTION_RECORDED,
+            payload={"key": "inv-1", "action": completed.model_dump(mode="json")},
+        ),
+        SimpleNamespace(
+            type=EventType.ACTION_RECORDED,
+            payload={"key": "inv-1", "action": trailing_unknown.model_dump(mode="json")},
+        ),
+        SimpleNamespace(
+            type=EventType.ACTION_RECORDED,
+            payload={"key": "inv-1", "action": trailing_started},
+        ),
+    ]
+    folded = fold_action_events(events)
+    assert folded["inv-1"].status is ActionStatus.COMPLETED
+    assert folded["inv-1"].external_id == "tx-1"
+
+    # COMPLETED -> COMPENSATED remains allowed.
+    events.append(
+        SimpleNamespace(
+            type=EventType.ACTION_COMPENSATED,
+            payload={"key": "inv-1", "action": compensated.model_dump(mode="json")},
+        )
+    )
+    folded_compensated = fold_action_events(events)
+    assert folded_compensated["inv-1"].status is ActionStatus.COMPENSATED

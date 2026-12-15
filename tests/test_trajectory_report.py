@@ -9,8 +9,19 @@ import pathlib
 import tempfile
 from typing import Any
 
+import pytest
+
 from continuum.analysis.trajectory_report import (
     TRAJECTORY_REPORT_CAP_BYTES,
+    _attempts_in_window,
+    _history_window,
+    _last_compaction_window,
+    _latest_actions,
+    _locate_action_type_step,
+    _plan_step_spans,
+    _stall_sites,
+    _top_failure_types,
+    _total_attempts,
     analyze_trajectory,
     build_trajectory_report,
     health_maybe_generate_trajectory_report,
@@ -21,7 +32,7 @@ from continuum.analysis.trajectory_report import (
 )
 from continuum.checkpoint import CheckpointManager
 from continuum.events import Event, EventType
-from continuum.models import Origin, Run, TrajectoryReport
+from continuum.models import Action, ActionStatus, Origin, Run, TrajectoryReport
 from continuum.state.semantic import project
 from continuum.storage import SQLiteStorage
 
@@ -988,3 +999,790 @@ def test_cli_report_run_with_no_events_says_so() -> None:
         assert payload["trajectory_report"] is None
     finally:
         pathlib.Path(path).unlink(missing_ok=True)
+
+
+def test_stall_sites_join_to_plan_step_span() -> None:
+    """Stall sites name the action type and the plan step whose span contains it (issue #1463)."""
+    storage = _make_storage()
+    try:
+        run_id = "run_1"
+        # Plan step 1
+        storage.append_event(
+            run_id,
+            EventType.PLAN_UPSERT,
+            {
+                "plan_id": "p1",
+                "units": [
+                    {
+                        "id": "step_fetch",
+                        "title": "fetch records",
+                        "status": "working",
+                        "depends_on": [],
+                    },
+                    {
+                        "id": "step_pay",
+                        "title": "process payment",
+                        "status": "pending",
+                        "depends_on": ["step_fetch"],
+                    },
+                ],
+            },
+        )
+        _add_failed_action(storage, run_id, "fetch_invoice", "inv:1")
+        _add_failed_action(storage, run_id, "fetch_invoice", "inv:2")
+
+        # Advance to plan step 2
+        storage.append_event(
+            run_id,
+            EventType.PLAN_UPSERT,
+            {
+                "plan_id": "p1",
+                "units": [
+                    {
+                        "id": "step_fetch",
+                        "title": "fetch records",
+                        "status": "done",
+                        "depends_on": [],
+                    },
+                    {
+                        "id": "step_pay",
+                        "title": "process payment",
+                        "status": "working",
+                        "depends_on": ["step_fetch"],
+                    },
+                ],
+            },
+        )
+        _add_failed_action(storage, run_id, "charge_card", "card:1")
+        _add_failed_action(storage, run_id, "charge_card", "card:2")
+
+        end = storage.last_sequence(run_id)
+        report = build_trajectory_report(storage, run_id, window_start=1, window_end=end)
+        assert "fetch_invoice@step_fetch" in report.stall_sites
+        assert "charge_card@step_pay" in report.stall_sites
+    finally:
+        storage.close()
+
+
+def test_stall_sites_fallback_without_plan_records_bare_action_type() -> None:
+    """A run without any plan upserted falls back to the bare action type (issue #1463)."""
+    storage = _make_storage()
+    try:
+        run_id = "run_1"
+        _add_failed_action(storage, run_id, "fetch_invoice", "inv:1")
+        _add_failed_action(storage, run_id, "fetch_invoice", "inv:2")
+        end = storage.last_sequence(run_id)
+        report = build_trajectory_report(storage, run_id, window_start=1, window_end=end)
+        assert report.stall_sites == ["fetch_invoice"]
+    finally:
+        storage.close()
+
+
+def test_render_trajectory_report_includes_located_stall_sites() -> None:
+    """The rendered trajectory report displays located stall sites (issue #1463)."""
+    report = TrajectoryReport(
+        report_id="rep-1234",
+        window_start=1,
+        window_end=20,
+        compaction_seq=20,
+        attempts=4,
+        total_attempts=4,
+        uncertain_count=0,
+        scar_rate=0.5,
+        stall_sites=["fetch_invoice@step_fetch", "charge_card@step_pay"],
+    )
+    lines = render_trajectory_report(report)
+    assert any(
+        "stall_sites: fetch_invoice@step_fetch, charge_card@step_pay" in line for line in lines
+    )
+
+
+def test_stall_sites_with_partial_plan_upsert_merges() -> None:
+    """Partial PLAN_UPSERT merges update cumulative plan state without losing earlier steps."""
+    storage = _make_storage()
+    try:
+        run_id = "run_1"
+        storage.append_event(
+            run_id,
+            EventType.PLAN_UPSERT,
+            {
+                "plan_id": "p1",
+                "units": [
+                    {
+                        "id": "step_1",
+                        "title": "first step",
+                        "status": "working",
+                    },
+                    {
+                        "id": "step_2",
+                        "title": "second step",
+                        "status": "pending",
+                    },
+                ],
+            },
+        )
+        _add_failed_action(storage, run_id, "first_action", "act:1")
+        _add_failed_action(storage, run_id, "first_action", "act:2")
+
+        # Partial upsert only marks step_1 done; step_2 is implicitly next (still pending)
+        storage.append_event(
+            run_id,
+            EventType.PLAN_UPSERT,
+            {
+                "plan_id": "p1",
+                "units": [
+                    {
+                        "id": "step_1",
+                        "title": "first step",
+                        "status": "done",
+                    },
+                ],
+            },
+        )
+        _add_failed_action(storage, run_id, "second_action", "act:3")
+        _add_failed_action(storage, run_id, "second_action", "act:4")
+
+        end = storage.last_sequence(run_id)
+        report = build_trajectory_report(storage, run_id, window_start=1, window_end=end)
+        assert "first_action@step_1" in report.stall_sites
+        assert "second_action@step_2" in report.stall_sites
+    finally:
+        storage.close()
+
+
+def test_stall_sites_after_plan_completion_records_bare_action_type() -> None:
+    """When a plan marks all units done, subsequent stalls fall back to bare action type."""
+    storage = _make_storage()
+    try:
+        run_id = "run_1"
+        storage.append_event(
+            run_id,
+            EventType.PLAN_UPSERT,
+            {
+                "plan_id": "p1",
+                "units": [
+                    {
+                        "id": "step_1",
+                        "title": "only step",
+                        "status": "working",
+                    },
+                ],
+            },
+        )
+        # Advance and complete plan
+        storage.append_event(
+            run_id,
+            EventType.PLAN_UPSERT,
+            {
+                "plan_id": "p1",
+                "units": [
+                    {
+                        "id": "step_1",
+                        "title": "only step",
+                        "status": "done",
+                    },
+                ],
+            },
+        )
+        # Stalling action happens after the plan finished
+        _add_failed_action(storage, run_id, "cleanup_task", "clean:1")
+        _add_failed_action(storage, run_id, "cleanup_task", "clean:2")
+
+        end = storage.last_sequence(run_id)
+        report = build_trajectory_report(storage, run_id, window_start=1, window_end=end)
+        assert report.stall_sites == ["cleanup_task"]
+    finally:
+        storage.close()
+
+
+def test_stall_sites_when_all_remaining_units_blocked() -> None:
+    """When all remaining units are blocked, subsequent stalls fall back to bare action type."""
+    storage = _make_storage()
+    try:
+        run_id = "run_1"
+        storage.append_event(
+            run_id,
+            EventType.PLAN_UPSERT,
+            {
+                "plan_id": "p1",
+                "units": [
+                    {
+                        "id": "step_1",
+                        "title": "step one",
+                        "status": "blocked",
+                    },
+                ],
+            },
+        )
+        _add_failed_action(storage, run_id, "fallback_task", "task:1")
+        _add_failed_action(storage, run_id, "fallback_task", "task:2")
+
+        end = storage.last_sequence(run_id)
+        report = build_trajectory_report(storage, run_id, window_start=1, window_end=end)
+        assert report.stall_sites == ["fallback_task"]
+    finally:
+        storage.close()
+
+
+def test_stall_sites_reupsert_unit_without_status_defaults_to_pending() -> None:
+    """Re-upserting a unit without status resets it to pending matching projection semantics."""
+    storage = _make_storage()
+    try:
+        run_id = "run_1"
+        # Initial upsert: step_a is done, step_b is working
+        storage.append_event(
+            run_id,
+            EventType.PLAN_UPSERT,
+            {
+                "plan_id": "p1",
+                "units": [
+                    {"id": "step_a", "title": "A", "status": "done"},
+                    {"id": "step_b", "title": "B", "status": "working"},
+                ],
+            },
+        )
+        # Re-upsert step_a with no status (resets to pending)
+        storage.append_event(
+            run_id,
+            EventType.PLAN_UPSERT,
+            {
+                "plan_id": "p1",
+                "units": [
+                    {"id": "step_a", "title": "A"},
+                    {"id": "step_b", "title": "B", "status": "done"},
+                ],
+            },
+        )
+        # step_b is done, step_a reset to pending, so step_a becomes active
+        _add_failed_action(storage, run_id, "retry_step_a", "act:1")
+        _add_failed_action(storage, run_id, "retry_step_a", "act:2")
+
+        end = storage.last_sequence(run_id)
+        report = build_trajectory_report(storage, run_id, window_start=1, window_end=end)
+        assert "retry_step_a@step_a" in report.stall_sites
+    finally:
+        storage.close()
+
+
+def test_plan_step_spans_and_locate_coverage() -> None:
+    """Comprehensive branch coverage for _plan_step_spans and _locate_action_type_step."""
+    # Empty spans
+    assert _locate_action_type_step("act", [], {}, []) is None
+
+    # Events with malformed PLAN_UPSERT payload (non-dict payload, non-list units, non-dict units, empty id)
+    ev_malformed_payload = Event.model_construct(
+        run_id="r1",
+        sequence=1,
+        type=EventType.PLAN_UPSERT,
+        payload="not-a-dict",
+    )
+    ev_malformed_units = Event(
+        run_id="r1",
+        sequence=2,
+        type=EventType.PLAN_UPSERT,
+        payload={"units": "not-a-list"},
+    )
+    ev_malformed_unit_entries = Event(
+        run_id="r1",
+        sequence=3,
+        type=EventType.PLAN_UPSERT,
+        payload={
+            "units": [
+                None,
+                123,
+                {"id": ""},
+                {"step_id": "step_alt", "status": "in_progress"},
+            ]
+        },
+    )
+    spans = _plan_step_spans([ev_malformed_payload, ev_malformed_units, ev_malformed_unit_entries])
+    assert len(spans) == 1
+    assert spans[0] == ("step_alt", 3, 3)
+
+    # _plan_step_spans when no transitions occurred
+    assert (
+        _plan_step_spans([Event(run_id="r1", sequence=1, type=EventType.TASK_UPDATED, payload={})])
+        == []
+    )
+
+    # _locate_action_type_step when stalling_keys match ACTION_RECONCILED and ACTION_COMPENSATED
+    latest_actions = {
+        "key1": Action(
+            run_id="r1", action_id="a1", action_type="stall_op", status=ActionStatus.FAILED
+        ),
+    }
+    events = [
+        Event(run_id="r1", sequence=1, type=EventType.ACTION_RECONCILED, payload={"key": "key1"}),
+        Event(run_id="r1", sequence=2, type=EventType.ACTION_COMPENSATED, payload={"key": "key1"}),
+    ]
+    spans_2 = [("step_x", 1, 5)]
+    assert _locate_action_type_step("stall_op", events, latest_actions, spans_2) == "step_x"
+
+    # _locate_action_type_step when payload has no raw_key but has action dict
+    events_no_raw_key = [
+        Event(
+            run_id="r1",
+            sequence=2,
+            type=EventType.ACTION_RECORDED,
+            payload={
+                "action": {
+                    "run_id": "r1",
+                    "action_id": "a2",
+                    "action_type": "stall_op",
+                    "status": "failed",
+                }
+            },
+        ),
+    ]
+    assert (
+        _locate_action_type_step("stall_op", events_no_raw_key, latest_actions, spans_2) == "step_x"
+    )
+
+    # _locate_action_type_step when stalling_keys not matched, fallback loop for ACTION_RECORDED
+    events_mismatched_key = [
+        Event(run_id="r1", sequence=1, type=EventType.WORK_COMPLETED, payload={}),
+        Event(
+            run_id="r1",
+            sequence=2,
+            type=EventType.ACTION_RECORDED,
+            payload={
+                "key": "other_key",
+                "action": {
+                    "run_id": "r1",
+                    "action_id": "a2",
+                    "action_type": "stall_op",
+                    "status": "failed",
+                },
+            },
+        ),
+    ]
+    assert (
+        _locate_action_type_step("stall_op", events_mismatched_key, latest_actions, spans_2)
+        == "step_x"
+    )
+
+    # _locate_action_type_step when action_type is completely missing from events
+    assert (
+        _locate_action_type_step("unknown_op", events_mismatched_key, latest_actions, spans_2)
+        is None
+    )
+
+    # _locate_action_type_step when events have non-dict payload
+    ev_non_dict_payload = [
+        Event.model_construct(
+            run_id="r1", sequence=1, type=EventType.ACTION_RECORDED, payload="not-dict"
+        ),
+    ]
+    assert (
+        _locate_action_type_step("stall_op", ev_non_dict_payload, latest_actions, spans_2) is None
+    )
+
+    # _locate_action_type_step when event sequences fall outside all spans
+    assert (
+        _locate_action_type_step("stall_op", events, latest_actions, [("step_far", 10, 20)]) is None
+    )
+
+    # _stall_sites with an event missing key
+    ev_no_key = [
+        Event(run_id="r1", sequence=1, type=EventType.ACTION_RECORDED, payload={}),
+    ]
+    assert _stall_sites(ev_no_key) == []
+
+
+def test_last_compaction_window_anchor_fallbacks_and_refusals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    storage = _make_storage(run_id="run_anchor")
+    try:
+        # Fallback when read_archived_events raises (lines 494-495)
+        monkeypatch.setattr(
+            storage,
+            "read_archived_events",
+            lambda run_id: (_ for _ in ()).throw(RuntimeError("archive read failure")),
+        )
+        # Event with invalid anchor_sequence falling back to ev.sequence (lines 504-505)
+        storage.append_event(
+            "run_anchor",
+            EventType.EVENT_LOG_ANCHORED,
+            {"anchor_sequence": "corrupt_not_an_int"},
+            source=Origin.DETERMINISTIC,
+        )
+        ev_anchored = list(storage.read_events("run_anchor"))[-1]
+        assert _last_compaction_window(storage, "run_anchor") == (0, ev_anchored.sequence)
+
+        # Event with None anchor_sequence and unparseable sequence field falling back to ev.sequence
+        storage2 = _make_storage(run_id="run_anchor_seq")
+        try:
+            storage2.append_event(
+                "run_anchor_seq",
+                EventType.EVENT_LOG_ANCHORED,
+                {"anchor_sequence": None, "sequence": "also_corrupt"},
+                source=Origin.DETERMINISTIC,
+            )
+            ev2 = list(storage2.read_events("run_anchor_seq"))[-1]
+            assert _last_compaction_window(storage2, "run_anchor_seq") == (0, ev2.sequence)
+        finally:
+            storage2.close()
+
+        # Multi-anchor window: anchors [3, 7] -> (3, 7)
+        storage3 = _make_storage(run_id="run_multi")
+        try:
+            storage3.append_event(
+                "run_multi",
+                EventType.EVENT_LOG_ANCHORED,
+                {"anchor_sequence": 3},
+                source=Origin.DETERMINISTIC,
+            )
+            storage3.append_event(
+                "run_multi",
+                EventType.EVENT_LOG_ANCHORED,
+                {"anchor_sequence": 7},
+                source=Origin.DETERMINISTIC,
+            )
+            assert _last_compaction_window(storage3, "run_multi") == (3, 7)
+        finally:
+            storage3.close()
+
+        # Refusal when window_end <= window_start (anchor <= 0)
+        storage4 = _make_storage(run_id="run_nonpos")
+        try:
+            storage4.append_event(
+                "run_nonpos",
+                EventType.EVENT_LOG_ANCHORED,
+                {"anchor_sequence": 0},
+                source=Origin.DETERMINISTIC,
+            )
+            assert _last_compaction_window(storage4, "run_nonpos") is None
+        finally:
+            storage4.close()
+
+        # No anchors: require_anchor=True returns None (line 508)
+        storage5 = _make_storage(run_id="run_no_anchors")
+        try:
+            assert _last_compaction_window(storage5, "run_no_anchors", require_anchor=True) is None
+
+            # No anchors: require_anchor=False with events present returns (0, window_end) (branch 514->520)
+            assert _last_compaction_window(storage5, "run_no_anchors", require_anchor=False) == (
+                0,
+                1,
+            )
+
+            # health_maybe_generate_trajectory_report delegates with require_anchor=True (line 568)
+            assert health_maybe_generate_trajectory_report(storage5, "run_no_anchors") is None
+
+            # No anchors: storage.last_sequence raises (lines 512-513)
+            monkeypatch.setattr(
+                storage5,
+                "last_sequence",
+                lambda run_id: (_ for _ in ()).throw(RuntimeError("last sequence failure")),
+            )
+            assert _last_compaction_window(storage5, "run_no_anchors") is None
+        finally:
+            storage5.close()
+
+        # No anchors: empty run with last_sequence == 0 (line 515)
+        storage_empty = SQLiteStorage(":memory:")
+        try:
+            storage_empty.create_run(Run(run_id="run_empty", goal="g"))
+            assert _last_compaction_window(storage_empty, "run_empty") is None
+        finally:
+            storage_empty.close()
+    finally:
+        storage.close()
+
+
+def test_record_trajectory_report_idempotency_and_malformed_prior(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    storage = _make_storage(run_id="run_rec")
+    try:
+        report = TrajectoryReport(
+            report_id="test_id_12345678",
+            window_start=0,
+            window_end=10,
+            compaction_seq=10,
+            attempts=1,
+            total_attempts=1,
+            uncertain_count=0,
+            scar_rate=0.0,
+            stall_sites=[],
+            top_failure_action_types=[],
+            created_at="2026-01-01T00:00:00Z",
+            derived_origin=Origin.DETERMINISTIC.value,
+        )
+
+        # 1. Archive-merge fallback when read_archived_events raises (lines 471-472)
+        monkeypatch.setattr(
+            storage,
+            "read_archived_events",
+            lambda run_id: (_ for _ in ()).throw(RuntimeError("archive read failure")),
+        )
+        saved = record_trajectory_report(storage, "run_rec", report)
+        assert saved.report_id == report.report_id
+
+        # 2. Malformed prior report payload handling and short-circuit idempotent re-record (lines 478-482)
+        storage2 = _make_storage(run_id="run_idempotent")
+        try:
+            # Append a malformed TRAJECTORY_REPORT event (same window_end, but bad payload)
+            storage2.append_event(
+                "run_idempotent",
+                EventType.TRAJECTORY_REPORT,
+                {"window_end": 10, "report_id": 12345},
+                source=Origin.DETERMINISTIC,
+            )
+            # Append a valid TRAJECTORY_REPORT event with matching window_end
+            storage2.append_event(
+                "run_idempotent",
+                EventType.TRAJECTORY_REPORT,
+                report.model_dump(mode="json"),
+                source=Origin.DETERMINISTIC,
+            )
+
+            events_before = list(storage2.read_events("run_idempotent"))
+            res = record_trajectory_report(storage2, "run_idempotent", report)
+            assert res.report_id == report.report_id
+            events_after = list(storage2.read_events("run_idempotent"))
+            # Ensure no new event was appended (idempotent short-circuit after skipping malformed)
+            assert len(events_after) == len(events_before)
+        finally:
+            storage2.close()
+    finally:
+        storage.close()
+
+
+def test_trajectory_report_shrink_loop_and_digest_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from continuum.analysis import trajectory_report as tr_mod
+
+    storage = _make_storage(run_id="run_shrink")
+    try:
+        _add_failed_action(storage, "run_shrink", "action_a", "k1")
+        _add_failed_action(storage, "run_shrink", "action_a", "k2")
+        _add_failed_action(storage, "run_shrink", "action_b", "k3")
+        _add_failed_action(storage, "run_shrink", "action_b", "k4")
+        end = storage.last_sequence("run_shrink")
+
+        # Cap set to 320: candidate sheds 1 stall site (leaving ['action_a'])
+        monkeypatch.setattr(tr_mod, "TRAJECTORY_REPORT_CAP_BYTES", 320)
+        rep1 = build_trajectory_report(storage, "run_shrink", 0, end)
+        assert rep1.stall_sites == ["action_a"]
+        assert rep1.top_failure_action_types == ["action_a", "action_b"]
+        assert rep1.report_id == rep1.digest()[:16]
+
+        # Cap set to 300: candidate sheds all stall sites and 1 top failure action type
+        monkeypatch.setattr(tr_mod, "TRAJECTORY_REPORT_CAP_BYTES", 300)
+        rep2 = build_trajectory_report(storage, "run_shrink", 0, end)
+        assert rep2.stall_sites == []
+        assert rep2.top_failure_action_types == ["action_a"]
+        assert rep2.report_id == rep2.digest()[:16]
+
+        # Cap set to 10: sheds all stall sites and failure types, hits break (line 420)
+        monkeypatch.setattr(tr_mod, "TRAJECTORY_REPORT_CAP_BYTES", 10)
+        rep3 = build_trajectory_report(storage, "run_shrink", 0, end)
+        assert rep3.stall_sites == []
+        assert rep3.top_failure_action_types == []
+        assert rep3.report_id == rep3.digest()[:16]
+    finally:
+        storage.close()
+
+
+def test_maybe_generate_trajectory_report_refusal_paths_and_fallbacks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Derived window is None (line 536)
+    storage_empty = SQLiteStorage(":memory:")
+    try:
+        storage_empty.create_run(Run(run_id="r_empty", goal="g"))
+        assert maybe_generate_trajectory_report(storage_empty, "r_empty") is None
+    finally:
+        storage_empty.close()
+
+    # 2. Explicit window with window_end <= window_start (line 540)
+    storage = _make_storage(run_id="run_maybe")
+    try:
+        assert (
+            maybe_generate_trajectory_report(storage, "run_maybe", window_start=5, window_end=5)
+            is None
+        )
+        assert (
+            maybe_generate_trajectory_report(storage, "run_maybe", window_start=5, window_end=4)
+            is None
+        )
+
+        # 3. Window with no events in range (line 555)
+        assert (
+            maybe_generate_trajectory_report(storage, "run_maybe", window_start=50, window_end=60)
+            is None
+        )
+
+        # 4. Non-quiet window (line 557)
+        storage.append_event("run_maybe", EventType.WORK_COMPLETED, {"count": 1, "failed": False})
+        assert (
+            maybe_generate_trajectory_report(
+                storage, "run_maybe", window_start=0, window_end=storage.last_sequence("run_maybe")
+            )
+            is None
+        )
+
+        # 5. Archive-merge fallback when read_archived_events raises (lines 545-546)
+        storage2 = _make_storage(run_id="run_quiet")
+        try:
+            _add_quiet_window_events(storage2, "run_quiet", count=2)
+            end = storage2.last_sequence("run_quiet")
+            first = True
+
+            def fail_first(run_id: str) -> list[Event]:
+                nonlocal first
+                if first:
+                    first = False
+                    raise RuntimeError("archive read failure")
+                return []
+
+            monkeypatch.setattr(storage2, "read_archived_events", fail_first)
+            report = maybe_generate_trajectory_report(
+                storage2, "run_quiet", window_start=0, window_end=end
+            )
+            assert report is not None
+            assert report.window_end == end
+
+            # 6. Prior report with matching window_end fails validation (lines 551-552)
+            storage3 = _make_storage(run_id="run_malformed_prior")
+            try:
+                storage3.append_event(
+                    "run_malformed_prior",
+                    EventType.TRAJECTORY_REPORT,
+                    {"window_end": 10, "scar_rate": "invalid_value"},
+                    source=Origin.DETERMINISTIC,
+                )
+                assert (
+                    maybe_generate_trajectory_report(
+                        storage3, "run_malformed_prior", window_start=0, window_end=10
+                    )
+                    is None
+                )
+            finally:
+                storage3.close()
+        finally:
+            storage2.close()
+    finally:
+        storage.close()
+
+
+def test_scan_helpers_parse_and_validation_fallbacks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. is_quiet_window WORK_COMPLETED unparseable count (lines 54-55)
+    ev_work_bad = Event(
+        run_id="r",
+        sequence=1,
+        type=EventType.WORK_COMPLETED,
+        payload={"count": "unparseable", "failed": False},
+    )
+    assert is_quiet_window([ev_work_bad]) is False
+
+    ev_work_bad_failed = Event(
+        run_id="r",
+        sequence=1,
+        type=EventType.WORK_COMPLETED,
+        payload={"count": "unparseable", "failed": True},
+    )
+    assert is_quiet_window([ev_work_bad_failed]) is True
+
+    # is_quiet_window TASK_UPDATED unparseable completed vs zero completed (lines 62-65)
+    ev_task_bad = Event(
+        run_id="r",
+        sequence=1,
+        type=EventType.TASK_UPDATED,
+        payload={"completed": "unparseable"},
+    )
+    assert is_quiet_window([ev_task_bad]) is False
+
+    ev_task_zero = Event(
+        run_id="r",
+        sequence=1,
+        type=EventType.TASK_UPDATED,
+        payload={"completed": 0},
+    )
+    assert is_quiet_window([ev_task_zero]) is True
+
+    # 2. _latest_actions payload validation fallback (lines 90-91)
+    ev_bad_action = Event(
+        run_id="r",
+        sequence=1,
+        type=EventType.ACTION_RECORDED,
+        payload={"key": "k1", "action": "not_a_dict"},
+    )
+    assert _latest_actions([ev_bad_action]) == {}
+
+    # 3. _total_attempts payload validation fallback (lines 140-141)
+    assert _total_attempts([ev_bad_action]) == 0
+
+    # 4. _top_failure_types validation and fallback branches (lines 322-323, 327-328, 334-335)
+    assert _top_failure_types([ev_bad_action]) == []
+
+    # TOOL_FAILED without tool_name falling back to action_type (lines 327-328)
+    ev_tool_action_type = Event(
+        run_id="r",
+        sequence=1,
+        type=EventType.TOOL_FAILED,
+        payload={"action_type": "fallback_tool_type"},
+    )
+    assert _top_failure_types([ev_tool_action_type]) == ["fallback_tool_type"]
+
+    # TOOL_FAILED without tool_name or action_type falling back to "unknown" (lines 327-328)
+    ev_tool_empty = Event(
+        run_id="r",
+        sequence=1,
+        type=EventType.TOOL_FAILED,
+        payload={},
+    )
+    assert _top_failure_types([ev_tool_empty]) == ["unknown"]
+
+    # Secondary loop validation failure and started/unknown fallback (lines 334-335, branch 331->330)
+    ev_other = Event(run_id="r", sequence=3, type=EventType.RUN_STARTED, payload={})
+    ev_started = Event(
+        run_id="r",
+        sequence=2,
+        type=EventType.ACTION_RECORDED,
+        payload={
+            "action": Action(
+                run_id="r",
+                action_id="a1",
+                action_type="started_op",
+                status=ActionStatus.STARTED,
+            ).model_dump(mode="json"),
+        },
+    )
+    assert _top_failure_types([ev_bad_action, ev_other, ev_started]) == ["started_op"]
+
+    # 5. _attempts_in_window recovery markers and keyless events (lines 348, 350-354)
+    ev_rec = Event(run_id="r", sequence=1, type=EventType.RECOVERY_STARTED, payload={})
+    ev_fork = Event(run_id="r", sequence=2, type=EventType.RUN_FORKED, payload={})
+    ev_lesson = Event(run_id="r", sequence=3, type=EventType.ATTEMPT_LESSON, payload={})
+    assert _attempts_in_window([ev_rec, ev_fork, ev_lesson]) == 3
+
+    ev_no_key = Event(run_id="r", sequence=1, type=EventType.ACTION_RECORDED, payload={})
+    assert _attempts_in_window([ev_no_key]) == 1
+
+    # 6. _history_window non-increasing sequence (branch 441->435) and analyze_trajectory empty (lines 458-459)
+    storage = _make_storage(run_id="r_hist")
+    try:
+        monkeypatch.setattr(
+            storage,
+            "read_events",
+            lambda run_id: [
+                Event(run_id="r_hist", sequence=5, type=EventType.RUN_STARTED, payload={}),
+                Event(run_id="r_hist", sequence=3, type=EventType.RUN_STARTED, payload={}),
+            ],
+        )
+        assert _history_window(storage, "r_hist") == (0, 5)
+
+        storage_empty = SQLiteStorage(":memory:")
+        try:
+            storage_empty.create_run(Run(run_id="r_empty", goal="g"))
+            assert analyze_trajectory(storage_empty, "r_empty") is None
+        finally:
+            storage_empty.close()
+    finally:
+        storage.close()

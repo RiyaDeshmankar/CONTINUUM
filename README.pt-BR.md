@@ -96,7 +96,7 @@ Verifique:
 ```bash
 continuum --help                 # ponto de entrada CLI
 continuum-mcp --help             # ponto de entrada do servidor MCP (precisa de [mcp] ou [dev])
-pytest -q                        # ~3680 coletados, ~3,636 passando, ~41 pulados em um ambiente mínimo (as contagens exatas variam)
+pytest -q                        # ~5842 coletados, ~5,842 passando, ~0 pulados em um ambiente mínimo (as contagens exatas variam)
 ruff check src/ tests/ examples/ && ruff format --check src/ tests/ examples/
 mypy src/continuum               # os três portões que o CI exige
 ```
@@ -121,7 +121,9 @@ from continuum import EventType, Run, SQLiteStorage, project
 
 store = SQLiteStorage("agent.db")
 store.create_run(Run(run_id="run_4821", goal="Analisar 10,000 documentos"))
-store.append_event("run_4821", EventType.RUN_STARTED, {"goal": "Analisar 10,000 documentos", "total": 10_000})
+store.append_event(
+    "run_4821", EventType.RUN_STARTED, {"goal": "Analisar 10,000 documentos", "total": 10_000}
+)
 
 for i, doc in enumerate(documents):
     analyze(doc)
@@ -129,7 +131,7 @@ for i, doc in enumerate(documents):
 
 # Após uma queda, um processo novo retoma exatamente de onde parou:
 state = project("run_4821", store.read_events("run_4821"))
-print(state.progress.completed)            # já feito, não se repete
+print(state.progress.completed)  # já feito, não se repete
 print(store.verify_events("run_4821").ok)  # True, cadeia intacta após a queda
 ```
 
@@ -193,7 +195,7 @@ Passo a passo completo com código em `docs/recovery_walkthrough.md` (`examples/
 | Adaptadores de frameworks | Integrações Python genérico, OpenAI Agents SDK, LangGraph e LangChain |
 | Loop de planejamento seguro | Verificação de observações com dois sinais escala ramos de alto risco para REQUIRES_REVIEW |
 | Revalidação periódica | Ambiente verificado novamente em agenda, detectando deriva no meio da execução dentro de um ciclo |
-| Log à prova de adulteração | Log de eventos encadeado (55 tipos de eventos) com verificação de integridade |
+| Log à prova de adulteração | Log de eventos encadeado (60 tipos de eventos) com verificação de integridade |
 | Porta de cumprimento | Chamadas de efeitos colaterais não reivindicadas são recusadas antes de disparar, mensagens de negação ensinam o protocolo de reivindicação |
 | Hooks de observação | Cada arquivo que uma CLI de código escreve se torna evidência verificada por digest, fora do controle do modelo |
 | Briefing de sessão | Sessões frescas aprendem o estado da execução de forma determinística no início, incluindo o resumo de raciocínio da sessão anterior |
@@ -385,7 +387,7 @@ Esquema v6. SQLite é primário, Postgres verificado por CI. Um log, muitas proj
 
 | Tabela | Propósito |
 |:--|:--|
-| `events` | Log somente anexado encadeado (55 tipos de eventos) |
+| `events` | Log somente anexado encadeado (60 tipos de eventos) |
 | `runs` | Metadados de execução com `parent_run_id` para multiagente |
 | `versions` | Instantâneos de SemanticState por checkpoint |
 | `checkpoints` | Registros de checkpoint selados com âncoras `RECOVERY` |
@@ -395,7 +397,7 @@ Esquema v6. SQLite é primário, Postgres verificado por CI. Um log, muitas proj
 
 ### Mapa de módulos, uma biblioteca, muitas superfícies
 
-O CONTINUUM é uma biblioteca (`src/continuum`, 132 módulos) mais uma suíte de testes grande (186 arquivos de teste, ~2,809 testes). Todos os módulos acrescentam e reproduzem um log de eventos encadeado:
+O CONTINUUM é uma biblioteca (`src/continuum`, 159 módulos) mais uma suíte de testes grande (302 arquivos de teste, ~5842 testes). Todos os módulos acrescentam e reproduzem um log de eventos encadeado:
 
 | Módulo | Papel |
 |:--|:--|
@@ -417,7 +419,7 @@ O CONTINUUM é uma biblioteca (`src/continuum`, 132 módulos) mais uma suíte de
 | `mcp/` | 12 ferramentas stdio mais autorização `authz.py` autenticação por token, allowlist, token de confirmação |
 | `serve/` | Sidecar stdio fio JSON + HTTP `CONTINUUM_SERVE_TOKEN` |
 | `dashboard/` | Dashboard web `app.py` `hitl.py` com botões HITL confirmar/reconciliar/completar, aviso de confiança de prefixo, fixações |
-| `cli/` | 54 comandos argparse, códigos de saída como veredito, `runs, start, inspect, resume, verify, health, tree, benchmark, attest, dashboard` |
+| `cli/` | 58 comandos argparse, códigos de saída como veredito, `runs, start, inspect, resume, verify, health, tree, benchmark, attest, review, dashboard` |
 | `otel.py` | Ponte de processador de spans do OpenTelemetry |
 | `benchmark/` | Harness do CONTINUUM-Bench, 5 cenários de queda + deriva de argumentos + suíte de recuperação de 14 cenários |
 
@@ -497,6 +499,30 @@ A abstração central: `estado semântico + validação do ambiente + reconcilia
 
 O CONTINUUM se situa na interseção de execução durável, rastreamento idempotente de efeitos colaterais e recuperação de falha para agentes LLM. Os vizinhos mais próximos são contratos de retomada verificados por máquina (Khan 2026), processamento transacional agêntico com admissão protegida por restrições (Mnemosyne 2026), análise de ataques de reversão de checkpoint (ACRFence 2026) e defesa de injeção de prompt em nível de design (CaMeL 2025). A lista completa anotada, fundamentos e auditoria de citações estão em [references/related-work.md](references/related-work.md).
 
+## Mapa de documentação
+
+Todas as páginas em `docs/` e o raciocínio por trás de cada uma:
+
+- **Referência e API**: [docs/api/README.md](docs/api/README.md) (biblioteca, CLI, MCP, sidecar),
+  [docs/GLOSSARY.md](docs/GLOSSARY.md) (todo termo de recuperação, cada um apontando para sua implementação),
+  [references/api.md](references/api.md), [references/cli.md](references/cli.md).
+- **Guias de tarefas**: [docs/guides/README.md](docs/guides/README.md),
+  [docs/recipes/README.md](docs/recipes/README.md), [docs/concepts/README.md](docs/concepts/README.md).
+- **Segurança**: [docs/threat_model.md](docs/threat_model.md) (o que é protegido, detectado e explicitamente não),
+  [docs/signing_key_rotation.md](docs/signing_key_rotation.md) (rotacionar um selo com chave sem quebrar a verificação de contratos mais antigos só com hash).
+- **Contratos e escala**: [docs/contract_compatibility.md](docs/contract_compatibility.md)
+  (uma promessa selada verificada por outra build),
+  [docs/multi_agent_isolation.md](docs/multi_agent_isolation.md) (isolamento de `run_id` compartilhado),
+  [docs/audit-provenance-compaction-294.md](docs/audit-provenance-compaction-294.md)
+  (proveniência que sobrevive à compactação).
+- **Autoria e operações**: [docs/adapters_guide.md](docs/adapters_guide.md) (escrever um adaptador),
+  [docs/cloud_api.md](docs/cloud_api.md) (camada opcional de implantação),
+  [docs/TESTING_MCP.md](docs/TESTING_MCP.md) (auditoria adversarial da superfície MCP),
+  [docs/CONTRIBUTING_ONBOARDING.md](docs/CONTRIBUTING_ONBOARDING.md) (orientação).
+- **Planos**: [docs/ARCHITECTURE_EVOLUTION.md](docs/ARCHITECTURE_EVOLUTION.md) (a estrela polar),
+  [docs/CONTINUUM_MASTER_PLAN.md](docs/CONTINUUM_MASTER_PLAN.md) (estado verificado e próximo trabalho),
+  [docs/research/README.md](docs/research/README.md) (as notas de onde vieram esses planos).
+
 ## Status e limitações
 
 - **Testado**: 3,636 passados + 23 pulados em uma execução completa na auditoria de 2026-08-24 desta árvore, CI impõe a suíte em Python 3.11, 3.12 e 3.13, e as contagens variam por plataforma e serviços opcionais como Postgres (ver [STATUS.md](STATUS.md)). A superfície MCP também foi auditada de forma adversarial sobre o protocolo ao vivo, ver [test.md](test.md).
@@ -566,3 +592,5 @@ Material de referência profundo:
 
 - [Issues](https://github.com/Cyrax321/CONTINUUM/issues) para bugs e recursos
 - [Discussions](https://github.com/Cyrax321/CONTINUUM/discussions) para propostas de design
+- [Notas de versão](docs/release-notes.md)
+- [Lista de verificação de versão](docs/release-checklist.md)

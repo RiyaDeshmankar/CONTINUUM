@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -64,6 +65,71 @@ def test_abort_scenario_reaches_abort_through_the_risk_path() -> None:
     )
     assert result.metrics["actual_mode"] == "abort"
     assert result.metrics["correct_mode"] == "abort"
+
+
+def test_duplicate_metrics_are_measured_not_hardcoded() -> None:
+    """The published zeros must be able to fail (#1572).
+
+    A benchmark that can only ever print ``0`` for ``duplicate_side_effects``
+    is a constant, not a measurement: a broken dedup path would report the
+    same number as a working one. This drives the horizon driver's ledger
+    probe directly, then breaks the ledger the way a real regression would
+    (``claim`` stops recognising completed actions). Both duplicate metrics
+    must move off zero. If they do not, the headline claim in the README is
+    unverifiable and this test is the thing that says so.
+    """
+
+    from benchmarks.horizon.driver import HorizonRun, SimulatedClock
+    from continuum.actions import ActionLedger, ActionOutcome
+    from continuum.checkpoint import CheckpointManager
+    from continuum.events import EventType
+    from continuum.models import Run
+    from continuum.storage import SQLiteStorage
+
+    def fresh_run() -> HorizonRun:
+        storage = SQLiteStorage(":memory:")
+        storage.create_run(Run(run_id="probe", goal="probe"))
+        storage.append_event("probe", EventType.RUN_STARTED, {"goal": "probe"})
+        return HorizonRun(
+            run_id="probe",
+            storage=storage,
+            clock=SimulatedClock(),
+            manager=CheckpointManager(storage),
+        )
+
+    # Healthy path: one effect per cycle, and every post-reconstruction
+    # re-attempt is refused by the ledger.
+    horizon = fresh_run()
+    for cycle in range(3):
+        horizon.perform_effect(cycle)
+        horizon.reperform_after_reconstruction(cycle)
+    assert horizon.side_effects_performed == 3
+    assert horizon.duplicate_work_avoided == 3
+    assert horizon.duplicate_side_effects() == 0, "a healthy run must report zero duplicates"
+
+    # Broken path: the ledger forgets every completion, exactly as a
+    # compaction or restore that dropped the action index would. A resumed
+    # agent cannot tell, so it performs the work again.
+    horizon = fresh_run()
+    for cycle in range(3):
+        horizon.perform_effect(cycle)
+
+    real_claim = ActionLedger.claim
+
+    def amnesiac_claim(self: ActionLedger, *args: object, **kwargs: object) -> ActionOutcome:
+        outcome = real_claim(self, *args, **kwargs)
+        return ActionOutcome(key=outcome.key, action=outcome.action, fresh=True)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(ActionLedger, "claim", amnesiac_claim)
+        horizon.reperform_after_reconstruction(0)
+    assert horizon.side_effects_performed == 4, (
+        "an amnesiac ledger should have re-executed the effect"
+    )
+    assert horizon.duplicate_side_effects() == 1, (
+        "duplicate_side_effects must be 1 once the ledger stops deduplicating; "
+        "if it stays 0 the published metric is a constant, not a measurement"
+    )
 
 
 def test_the_engines_abort_path_is_reachable_independently_of_the_scenario() -> None:
@@ -137,6 +203,32 @@ def test_all_six_metrics_emitted_per_run_and_rendered() -> None:
             assert metric.lower() in md.lower()
 
 
+def _isolated_repo_copy(tmp_path: Path) -> Path:
+    """Copy the pieces ``benchmarks/run.py`` reads/writes into ``tmp_path``.
+
+    The runner resolves ``README.md`` and ``references/bench.md`` from
+    its own ``parent.parent`` and inserts ``parent.parent / "src"`` on
+    ``sys.path``, so copying ``src/``, ``benchmarks/``, ``README.md``
+    and ``references/bench.md`` in the same layout gives the subprocess
+    an isolated repo root. Under ``-n auto`` the two README-mutating
+    tests can then run on different xdist workers without racing on
+    (or restoring) the tracked tree: each rewrites only its own copy.
+    """
+    root = Path(__file__).resolve().parents[1]
+    copy_root = tmp_path / "repo"
+    copy_root.mkdir(parents=True)
+    ignore = shutil.ignore_patterns("__pycache__", "out", "*.pyc")
+    shutil.copytree(root / "src", copy_root / "src", ignore=ignore)
+    shutil.copytree(root / "benchmarks", copy_root / "benchmarks", ignore=ignore)
+    if (root / "README.md").exists():
+        shutil.copy2(root / "README.md", copy_root / "README.md")
+    bench_md = root / "references" / "bench.md"
+    if bench_md.exists():
+        (copy_root / "references").mkdir(parents=True)
+        shutil.copy2(bench_md, copy_root / "references" / "bench.md")
+    return copy_root
+
+
 @pytest.mark.slow
 def test_table_regenerates_from_runner_no_invented_numbers(tmp_path: Path) -> None:
     # Prove the table is not hand-edited: delete it and re-run, it should reappear identical
@@ -157,76 +249,65 @@ def test_table_regenerates_from_runner_no_invented_numbers(tmp_path: Path) -> No
     lines1 = [line for line in md1.splitlines() if not line.startswith("Generated:")]
     lines2 = [line for line in md2.splitlines() if not line.startswith("Generated:")]
     assert lines1 == lines2
-    # Also test README regeneration. Anchor to the repo root: a relative
-    # README.md only resolves when pytest runs from the root, and the
-    # regeneration subprocess needs the anchored script path and cwd alike
-    # (issue #837).
-    root = Path(__file__).resolve().parents[1]
+    # Also test README regeneration, in an isolated copy of the repo:
+    # the subprocess rewrites README.md, and running it against the
+    # tracked tree races the --publish test when xdist schedules the
+    # two on different workers. The copy keeps the anchored script
+    # path and cwd issue #837 requires, without touching the real
+    # README.md (so no read/restore of it can race another worker).
+    root = _isolated_repo_copy(tmp_path)
     readme = root / "README.md"
     if readme.exists():
         original = readme.read_text(encoding="utf-8")
-        # Simulate deleting the bench section
         if "<!-- BENCH:START -->" in original:
             # Run the runner's README regeneration via benchmarks/run.py
             import subprocess
             import sys
 
-            try:
-                result = subprocess.run(
-                    [sys.executable, str(root / "benchmarks/run.py")],
-                    capture_output=True,
-                    text=True,
-                    # The runner executes the full horizon, fault-injection and
-                    # crash-recovery suites, which takes minutes on a cold
-                    # Windows runner -- 60s timed out there (seen on this job
-                    # across unrelated PRs). Match the 600s the --publish test
-                    # below already grants the same script.
-                    timeout=600,
-                    cwd=root,
-                )
-                assert result.returncode == 0, result.stderr
-                regenerated = readme.read_text(encoding="utf-8")
-                assert "<!-- BENCH:START -->" in regenerated
-                assert "<!-- BENCH:END -->" in regenerated
-            finally:
-                # Restore the tracked file even when an assertion above fails,
-                # so a red test never leaves the working tree dirty.
-                readme.write_text(original, encoding="utf-8")
-
-
-@pytest.mark.slow
-def test_publish_flag_refreshes_bench_md() -> None:
-    # --publish refreshes the latest-results block in references/bench.md
-    # without touching the default-run behavior above. Same anchoring and
-    # restore discipline as the README test (issue #837).
-    root = Path(__file__).resolve().parents[1]
-    bench_md = root / "references" / "bench.md"
-    readme = root / "README.md"
-    if bench_md.exists():
-        original_bench = bench_md.read_text(encoding="utf-8")
-        original_readme = readme.read_text(encoding="utf-8") if readme.exists() else None
-        import subprocess
-        import sys
-
-        try:
             result = subprocess.run(
-                [sys.executable, str(root / "benchmarks/run.py"), "--publish"],
+                [sys.executable, str(root / "benchmarks/run.py")],
                 capture_output=True,
                 text=True,
+                # The runner executes the full horizon, fault-injection and
+                # crash-recovery suites, which takes minutes on a cold
+                # Windows runner -- 60s timed out there (seen on this job
+                # across unrelated PRs). Match the 600s the --publish test
+                # below already grants the same script.
                 timeout=600,
                 cwd=root,
             )
             assert result.returncode == 0, result.stderr
-            regenerated = bench_md.read_text(encoding="utf-8")
+            regenerated = readme.read_text(encoding="utf-8")
             assert "<!-- BENCH:START -->" in regenerated
             assert "<!-- BENCH:END -->" in regenerated
-            assert regenerated.count("<!-- BENCH:START -->") == 1
-        finally:
-            # The subprocess also rewrites README.md with a fresh timestamp,
-            # so restore both files and never leave the tree dirty.
-            bench_md.write_text(original_bench, encoding="utf-8")
-            if original_readme is not None:
-                readme.write_text(original_readme, encoding="utf-8")
+
+
+@pytest.mark.slow
+def test_publish_flag_refreshes_bench_md(tmp_path: Path) -> None:
+    # --publish refreshes the latest-results block in references/bench.md
+    # without touching the default-run behavior above. Same isolated-copy
+    # anchoring as the README test (issue #837): the subprocess also
+    # rewrites README.md, so both writes land in the copy under tmp_path
+    # and can neither race the README test on another xdist worker nor
+    # leave the tracked tree dirty.
+    root = _isolated_repo_copy(tmp_path)
+    bench_md = root / "references" / "bench.md"
+    if bench_md.exists():
+        import subprocess
+        import sys
+
+        result = subprocess.run(
+            [sys.executable, str(root / "benchmarks/run.py"), "--publish"],
+            capture_output=True,
+            text=True,
+            timeout=600,
+            cwd=root,
+        )
+        assert result.returncode == 0, result.stderr
+        regenerated = bench_md.read_text(encoding="utf-8")
+        assert "<!-- BENCH:START -->" in regenerated
+        assert "<!-- BENCH:END -->" in regenerated
+        assert regenerated.count("<!-- BENCH:START -->") == 1
 
 
 @pytest.mark.slow
@@ -235,7 +316,6 @@ def test_shared_emitter_schema_with_fault_injection() -> None:
     import json
     import os
     import tempfile
-    from datetime import datetime
 
     from benchmarks.horizon.emitter import emit_horizon_report
     from benchmarks.horizon.runner import run_horizon_suite
@@ -245,9 +325,10 @@ def test_shared_emitter_schema_with_fault_injection() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         from benchmarks.fault_injection.emitter import emit_fault_injection_report
         from continuum.benchmark.phase6.metrics import BenchmarkReport
+        from continuum.models import utcnow
 
         dummy_fault = BenchmarkReport(
-            generated_at=datetime.now(),
+            generated_at=utcnow(),
             results=[
                 ScenarioResult(
                     scenario="fault_test",
@@ -263,6 +344,9 @@ def test_shared_emitter_schema_with_fault_injection() -> None:
         hj_data = json.loads(Path(hj).read_text(encoding="utf-8"))
         for data in (fj_data, hj_data):
             assert "benchmark" in data
+            # Versioned shared envelope (issue #293): both emitters must
+            # agree on one version or the scorecards are not comparable.
+            assert data["schema_version"] == 1
             assert "generated_at" in data
             assert "summary" in data
             assert "results" in data
@@ -270,3 +354,40 @@ def test_shared_emitter_schema_with_fault_injection() -> None:
                 assert "scenario" in r
                 assert "outcome" in r
                 assert "metrics" in r
+        from benchmarks.fault_injection.emitter import SCHEMA_VERSION as FAULT_SCHEMA_VERSION
+        from benchmarks.horizon.emitter import SCHEMA_VERSION as HORIZON_SCHEMA_VERSION
+
+        assert FAULT_SCHEMA_VERSION == HORIZON_SCHEMA_VERSION == 1
+
+
+@pytest.mark.slow
+def test_benchmark_report_timestamps_are_utc_aware(monkeypatch: pytest.MonkeyPatch) -> None:
+    """All benchmark entry points stamp reports with timezone-aware UTC."""
+    from datetime import timedelta
+
+    from benchmarks.fault_injection import runner as fault_runner
+    from benchmarks.horizon.runner import run_horizon_suite
+    from continuum.benchmark.phase6.harness import run_benchmark
+
+    assert run_benchmark([]).generated_at.utcoffset() == timedelta(0)
+    assert run_horizon_suite([]).generated_at.utcoffset() == timedelta(0)
+
+    monkeypatch.setattr(
+        fault_runner,
+        "run_fault_injection_suite",
+        lambda faults=None: (
+            [],
+            {
+                "total": 0,
+                "detected": 0,
+                "detection_rate": 0.0,
+                "unsafe_resume": 0,
+                "unsafe_resume_rate": 0.0,
+                "false_positive_rate": 0.0,
+                "false_positive": False,
+                "propagation_distance": 0.0,
+            },
+        ),
+    )
+
+    assert fault_runner.run_benchmark_suite().generated_at.utcoffset() == timedelta(0)

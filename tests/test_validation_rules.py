@@ -15,6 +15,7 @@ finding rather than a silent gap.
 from __future__ import annotations
 
 from collections.abc import Iterator
+from datetime import UTC, datetime
 
 import pytest
 
@@ -22,10 +23,17 @@ from continuum.checkpoint import CheckpointManager
 from continuum.environment import StaticProvider, capture
 from continuum.events import EventType
 from continuum.models import (
+    Approval,
+    ApprovalStatus,
     Component,
     ComponentValidationEntry,
+    Decision,
     EnvironmentSnapshot,
+    EnvResource,
+    Finding,
     Goal,
+    PlanStep,
+    PlanStepStatus,
     RecoveryMode,
     RecoverySafety,
     Run,
@@ -788,3 +796,287 @@ def test_conformance_accepts_a_callers_own_state() -> None:
 
 def test_the_builtin_rule_satisfies_the_protocol() -> None:
     assert isinstance(RevokedApprovalRule(), ValidationRule)
+
+
+# --- several revoked approvals name one subject: which one wins -------------- #
+
+
+def _revoked(subject: str, approval_id: str, granted_at: datetime | None) -> Approval:
+    return Approval(
+        approval_id=approval_id,
+        subject=subject,
+        status=ApprovalStatus.REVOKED,
+        granted_at=granted_at,
+    )
+
+
+def _state_with(approvals: list[Approval]) -> SemanticState:
+    """State whose one decision is the subject every approval in the list names."""
+    return SemanticState(
+        run_id="run_1",
+        goal=Goal(description="g"),
+        decisions=[Decision(decision_id="decision_1", decision="adopt policy P-42")],
+        approvals=approvals,
+    )
+
+
+def _authorizing_approval(findings: list[ComponentValidationEntry]) -> str:
+    """The id of the approval the single finding blames."""
+    assert len(findings) == 1, findings
+    detail = findings[0].detail
+    assert detail.startswith("authorizing approval ")
+    return detail.removeprefix("authorizing approval ").removesuffix(" was revoked")
+
+
+def test_revoked_approval_names_the_earliest_of_two_dated_revocations() -> None:
+    """Two revoked approvals authorize one decision; the earlier revocation owns the finding.
+
+    The index keeps one entry per subject so an over-determined decision reports
+    a single verdict, and "earliest" is what makes it the binding one: an
+    authorization already lost cannot be lost again by a later grant.
+    """
+    later = _revoked("decision_1", "approval_late", datetime(2026, 3, 1, tzinfo=UTC))
+    earlier = _revoked("decision_1", "approval_early", datetime(2026, 1, 1, tzinfo=UTC))
+
+    findings = RevokedApprovalRule().evaluate(_state_with([later, earlier]))
+
+    assert findings[0].component is Component.DECISION
+    assert findings[0].status is StateStatus.INVALID
+    assert _authorizing_approval(findings) == "approval_early"
+
+
+def test_revoked_approval_keeps_a_dated_revocation_against_a_later_undated_one() -> None:
+    """An undated revocation arriving second cannot displace a dated one.
+
+    Without a granted_at there is no way to tell it is earlier, and silently
+    swapping it in would make the finding unanswerable: the detail names an
+    approval whose revocation time cannot be reconstructed.
+    """
+    dated = _revoked("decision_1", "approval_dated", datetime(2026, 1, 1, tzinfo=UTC))
+    undated = _revoked("decision_1", "approval_undated", None)
+
+    findings = RevokedApprovalRule().evaluate(_state_with([dated, undated]))
+
+    assert _authorizing_approval(findings) == "approval_dated"
+
+
+def test_revoked_approval_lets_a_dated_revocation_displace_an_undated_one() -> None:
+    """Symmetric to the case above: a dated revocation always answers for the subject.
+
+    The undated entry got the slot only because nothing dated had arrived yet;
+    once one does, it is the answerable revocation, whatever the arrival order.
+    """
+    dated = _revoked("decision_1", "approval_dated", datetime(2026, 1, 1, tzinfo=UTC))
+    undated = _revoked("decision_1", "approval_undated", None)
+
+    findings = RevokedApprovalRule().evaluate(_state_with([undated, dated]))
+
+    assert _authorizing_approval(findings) == "approval_dated"
+
+
+# --- conformance rejects a rule that breaks the return contract ------------- #
+
+
+def test_conformance_rejects_an_evaluate_that_returns_no_list() -> None:
+    """The runner catches a malformed return; conformance must not wave it through.
+
+    ``_evaluate_all`` is the one place the return type is enforced, so both
+    surfaces have to fail on it: a rule whose evaluate returns a string shapes
+    a report the seam never promised to merge.
+    """
+    report = check_validation_rule(_MalformedReturnRule())
+
+    assert not report.passed
+    assert any("expected a list" in failure for failure in report.failures)
+
+
+def test_conformance_rejects_a_well_typed_list_with_a_mistyped_item() -> None:
+    """A list of anything but entries is a list that carries nothing the seam can use."""
+    report = check_validation_rule(_MalformedItemRule())
+
+    assert not report.passed
+    assert any("expected ComponentValidationEntry" in failure for failure in report.failures)
+
+
+def test_conformance_rejects_a_rule_whose_evaluate_is_not_callable() -> None:
+    """A name without a callable evaluate is a rule that cannot be run at all."""
+
+    class _NotCallableRule:
+        name = "test:not_callable"
+
+        evaluate = None  # type: ignore[assignment]
+
+    report = check_validation_rule(_NotCallableRule())
+
+    assert not report.passed
+    assert any("no callable 'evaluate' method" in failure for failure in report.failures)
+
+
+# --- revoked approvals: empty subjects, findings, and plan steps (#2136) ---- #
+
+
+def _state_with_components(
+    *,
+    findings: list[Finding] | None = None,
+    plan: list[PlanStep] | None = None,
+    approvals: list[Approval] | None = None,
+) -> SemanticState:
+    """A state whose findings and plan steps are the subjects approvals may name."""
+    return SemanticState(
+        run_id="run_1",
+        goal=Goal(description="g"),
+        findings=findings or [],
+        plan=plan or [],
+        approvals=approvals or [],
+    )
+
+
+def test_revoked_approval_skips_approvals_that_name_no_subject() -> None:
+    """A revoked approval with an empty subject authorizes nothing, so nothing is scanned.
+
+    The subject index is built from stripped subjects and an empty one is dropped
+    before a single component is examined: a run whose every revocation names the
+    void reports no findings at all.
+    """
+    state = _state_with_components(
+        findings=[Finding(finding_id="finding_1", claim="X")],
+        plan=[PlanStep(step_id="step_1", description="do the work")],
+        approvals=[
+            Approval(approval_id="approval_blank", subject="", status=ApprovalStatus.REVOKED),
+            Approval(approval_id="approval_spaces", subject="   ", status=ApprovalStatus.REVOKED),
+        ],
+    )
+
+    assert RevokedApprovalRule().evaluate(state) == []
+
+
+def test_revoked_approval_binds_a_whitespace_padded_subject() -> None:
+    """Stripping the subject is what makes ' finding_1 ' and 'finding_1' the same key.
+
+    The empty-subject filter and the index share one strip, and that strip is
+    normalization, not a way for a padded subject to slip past the rule.
+    """
+    state = _state_with_components(
+        findings=[Finding(finding_id="finding_1", claim="X")],
+        approvals=[
+            Approval(approval_id="approval_1", subject=" finding_1 ", status=ApprovalStatus.REVOKED)
+        ],
+    )
+
+    findings = RevokedApprovalRule().evaluate(state)
+
+    assert [e.component_id for e in findings] == ["finding_1"]
+
+
+def test_revoked_approval_invalidates_the_finding_it_authorized() -> None:
+    """A revoked approval whose subject names a finding pulls that finding to invalid."""
+    state = _state_with_components(
+        findings=[
+            Finding(finding_id="finding_authorized", claim="X"),
+            Finding(finding_id="finding_unrelated", claim="Y"),
+            Finding(
+                finding_id="finding_already_invalid",
+                claim="Z",
+                status=StateStatus.INVALID,
+            ),
+        ],
+        approvals=[
+            Approval(
+                approval_id="approval_1",
+                subject="finding_authorized",
+                status=ApprovalStatus.REVOKED,
+            ),
+            Approval(
+                approval_id="approval_2",
+                subject="finding_already_invalid",
+                status=ApprovalStatus.REVOKED,
+            ),
+        ],
+    )
+
+    findings = RevokedApprovalRule().evaluate(state)
+
+    # Only the valid finding whose authorization was lost is reported: a finding
+    # already invalid gains nothing from being told so again, and a finding no
+    # revocation names is not asked about.
+    assert len(findings) == 1
+    entry = findings[0]
+    assert entry.component is Component.FINDING
+    assert entry.component_id == "finding_authorized"
+    assert entry.status is StateStatus.INVALID
+    assert entry.rule == "builtin:revoked_approval"
+    assert "approval_1 was revoked" in entry.detail
+
+
+def test_revoked_approval_invalidates_outstanding_plan_steps_only() -> None:
+    """A revoked approval blocks work that is still outstanding, never finished work."""
+    state = _state_with_components(
+        plan=[
+            PlanStep(step_id="step_pending", description="queued"),
+            PlanStep(
+                step_id="step_active", description="running", status=PlanStepStatus.IN_PROGRESS
+            ),
+            PlanStep(step_id="step_blocked", description="waiting", status=PlanStepStatus.BLOCKED),
+            PlanStep(step_id="step_done", description="finished", status=PlanStepStatus.COMPLETED),
+        ],
+        approvals=[
+            Approval(approval_id=approval_id, subject=step_id, status=ApprovalStatus.REVOKED)
+            for step_id, approval_id in (
+                ("step_pending", "approval_1"),
+                ("step_active", "approval_2"),
+                ("step_blocked", "approval_3"),
+                ("step_done", "approval_4"),
+            )
+        ],
+    )
+
+    findings = RevokedApprovalRule().evaluate(state)
+
+    # Completed work cannot be retroactively un-authorized: it already happened.
+    assert {e.component_id for e in findings} == {"step_pending", "step_active", "step_blocked"}
+    assert all(e.component is Component.PLAN for e in findings)
+    assert all(e.status is StateStatus.INVALID for e in findings)
+    assert all(e.rule == "builtin:revoked_approval" for e in findings)
+    assert all("was revoked" in e.detail for e in findings)
+
+
+# --- conformance: the environment is observed, not edited ------------------- #
+
+
+class _EnvironmentMutatingRule:
+    """A rule that edits the environment it was handed.
+
+    Frozen pydantic models refuse attribute assignment, but a mapping field is
+    still mutable in place, which is exactly the side channel this check exists
+    to close.
+    """
+
+    name = "test:environment_mutating"
+
+    def evaluate(self, state, environment=None):  # type: ignore[no-untyped-def]
+        if environment is not None:
+            environment.resources["poisoned"] = EnvResource(name="poisoned")
+        return []
+
+
+def test_conformance_detects_a_rule_that_mutates_the_environment() -> None:
+    """A rule that edits the environment fails conformance and is told why."""
+    environment = EnvironmentSnapshot(run_id="run_1")
+
+    report = check_validation_rule(_EnvironmentMutatingRule(), environment=environment)
+
+    assert not report.passed
+    assert any("mutated the environment" in failure for failure in report.failures)
+
+
+def test_conformance_blames_the_environment_and_not_the_state_when_only_the_environment_moved() -> (
+    None
+):
+    """The two read-only checks are independent: one diagnostic per input moved."""
+    environment = EnvironmentSnapshot(run_id="run_1")
+
+    report = check_validation_rule(_EnvironmentMutatingRule(), environment=environment)
+
+    assert not report.passed
+    assert not any("mutated the state" in failure for failure in report.failures)
+    assert any("mutated the environment" in failure for failure in report.failures)

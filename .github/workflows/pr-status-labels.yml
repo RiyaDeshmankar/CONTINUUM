@@ -12,6 +12,10 @@ on:
 # The intended change is recorded as an artifact and applied by the
 # "PR Status Labels Apply" workflow, which runs in the base repository
 # context via workflow_run and holds real write access.
+concurrency:
+  group: pr-status-labels-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 permissions: {}
 
 jobs:
@@ -47,10 +51,13 @@ jobs:
                   thank: false,
                 };
               } else {
-                // COMMENT reviews do not change approval status.
-                // No artifact is written; the apply workflow skips.
+                // COMMENT and other non-approval reviews do not change status.
+                // Write an explicit skip intent so the apply workflow cleanly skips.
                 core.info("Comment review: nothing to do.");
-                return;
+                intent = {
+                  skip: true,
+                  pr_number: pr.number,
+                };
               }
             } else {
               const action = context.payload.action;

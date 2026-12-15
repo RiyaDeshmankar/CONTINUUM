@@ -26,11 +26,12 @@ require the ``mcp`` extra. Authentication is a fail-closed shared secret (see
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import sys
 import threading
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any, TextIO, cast
 
 from continuum.actions.ledger import ActionLedger
@@ -48,6 +49,7 @@ from continuum.models import (
 )
 from continuum.recovery.contract import render_contract
 from continuum.recovery.guidance import human_steps_for, self_report_guidance
+from continuum.recovery.risk import DEFAULT_RISK_BATCH_LIMIT, ingest_risk_stream
 from continuum.state.semantic import project
 from continuum.storage import RunNotFound, Storage, open_storage
 
@@ -73,6 +75,7 @@ MUTATING = {
     "fail_action",
     "reconcile_action",
     "compensate_action",
+    "ingest_risks",
 }
 
 #: HTTP requests longer than this are refused with 413 before the body is read.
@@ -90,6 +93,15 @@ SIDECAR_DRAIN_LIMIT_BYTES = 256 * 1024 * 1024
 #: Read granularity while draining, and the cap on one chunk-framing line.
 _DRAIN_READ_BYTES = 1024 * 1024
 _CHUNK_LINE_LIMIT = 65536
+
+#: How long one request body may stall before the read is abandoned. A caller
+#: that declared a body it stopped writing -- a monitoring feed whose process
+#: died mid-batch, a socket that lost its route -- would otherwise hold its
+#: handler thread, and the write transaction that thread opened, for as long as
+#: the socket stays half-open. That is the wedge a dead feed becomes against the
+#: durability plane, so the read is bounded, answered, and closed rather than
+#: waited on (issue #1425).
+SIDECAR_BODY_TIMEOUT_SECONDS = 30.0
 
 
 class MalformedRunLog(RuntimeError):
@@ -135,31 +147,126 @@ class BadRequest(SidecarError):
 class SidecarAuth:
     """Fail-closed shared-secret authentication for the sidecar.
 
-    When ``expected`` is ``None`` (the default), authentication is disabled and
-    the sidecar behaves as before. When set, every call must present the
-    matching ``auth_token`` parameter or it is refused -- reads as well as
-    writes, not only the methods in ``MUTATING``. A missing or wrong secret
-    always refuses; an empty configured secret refuses rather than opening the
-    door.
+    Supports per-client tokens and a dedicated confirmation credential.
+    When configured, calls must present a matching bearer token in the
+    Authorization header or auth_token parameter. Confirmation (the confirm method)
+    requires a dedicated confirm credential so that normal client agents cannot
+    self-certify or approve human reviews.
+
+    Token comparisons use constant-time matching (hmac.compare_digest) to eliminate
+    timing side channels.
     """
 
-    def __init__(self, expected: str | None = None) -> None:
-        self.expected = expected
+    def __init__(
+        self,
+        expected: str | None = None,
+        *,
+        client_tokens: str | Sequence[str] | set[str] | None = None,
+        confirm_token: str | None = None,
+    ) -> None:
+        tokens: set[str] = set()
+        if expected and expected.strip():
+            tokens.add(expected.strip())
+        if client_tokens is not None:
+            if isinstance(client_tokens, str):
+                for item in client_tokens.split(","):
+                    if item.strip():
+                        tokens.add(item.strip())
+            else:
+                for item in client_tokens:
+                    if str(item).strip():
+                        tokens.add(str(item).strip())
+        self.client_tokens = tokens
+        self.confirm_token = (
+            confirm_token.strip() if confirm_token and confirm_token.strip() else None
+        )
+
+    @classmethod
+    def from_environ(cls, env: Mapping[str, str] | None = None) -> SidecarAuth:
+        """Construct SidecarAuth from environment variables."""
+        environ = os.environ if env is None else env
+        single = environ.get("CONTINUUM_SERVE_TOKEN") or None
+        multi = environ.get("CONTINUUM_SERVE_CLIENT_TOKENS") or None
+        tokens: list[str] = []
+        if single and single.strip():
+            tokens.append(single.strip())
+        if multi:
+            tokens.extend([item.strip() for item in multi.split(",") if item.strip()])
+        confirm_token = environ.get("CONTINUUM_SERVE_CONFIRM_TOKEN") or None
+        return cls(
+            expected=tokens[0] if tokens else None,
+            client_tokens=tokens if tokens else None,
+            confirm_token=confirm_token,
+        )
+
+    @property
+    def expected(self) -> str | None:
+        """First configured client token, for backward compatibility."""
+        if not self.client_tokens:
+            return None
+        return next(iter(self.client_tokens))
+
+    @expected.setter
+    def expected(self, val: str | None) -> None:
+        self.client_tokens.clear()
+        if val and val.strip():
+            self.client_tokens.add(val.strip())
+
+    @property
+    def client_auth_disabled(self) -> bool:
+        """True when no client secret is configured."""
+        return len(self.client_tokens) == 0
 
     @property
     def disabled(self) -> bool:
-        """True when no secret is configured, so authentication is off."""
-        return self.expected is None or self.expected == ""
+        """True when neither client tokens nor confirm token are configured."""
+        return self.client_auth_disabled and self.confirm_token is None
 
     def verify(self, token: str | None) -> None:
-        """Accept matching tokens; raise NotAuthorized otherwise, unless disabled."""
-        if self.disabled:
+        """Accept matching client tokens; raise NotAuthorized otherwise, unless disabled."""
+        if self.client_auth_disabled:
             return
-        if not token or token != self.expected:
+        if not token:
             raise NotAuthorized(
                 "expected shared secret (set CONTINUUM_SERVE_TOKEN on the server "
                 "and pass auth_token on the client)"
             )
+        token_bytes = token.encode("utf-8")
+        matched = False
+        for candidate in self.client_tokens:
+            if hmac.compare_digest(token_bytes, candidate.encode("utf-8")):
+                matched = True
+        if not matched:
+            raise NotAuthorized(
+                "expected shared secret (set CONTINUUM_SERVE_TOKEN on the server "
+                "and pass auth_token on the client)"
+            )
+
+    def verify_confirm(self, token: str | None) -> None:
+        """Verify confirm credential; normal client tokens are explicitly rejected."""
+        if self.confirm_token is not None:
+            if not token:
+                raise NotAuthorized(
+                    "confirm requires dedicated confirm credential (set CONTINUUM_SERVE_CONFIRM_TOKEN "
+                    "on the server and provide confirm_token or Authorization header)"
+                )
+            if not hmac.compare_digest(token.encode("utf-8"), self.confirm_token.encode("utf-8")):
+                raise NotAuthorized(
+                    "an agent holding a normal token cannot call confirm; "
+                    "dedicated confirm credential required"
+                )
+            return
+
+        # No confirm token configured on server:
+        if not self.client_auth_disabled:
+            # Client auth is enabled, but no confirm token configured: fail closed!
+            raise NotAuthorized(
+                "confirm requires dedicated confirm credential (set CONTINUUM_SERVE_CONFIRM_TOKEN "
+                "on the server); an agent holding a normal token cannot call confirm"
+            )
+
+        # Entire auth system is disabled (testing/local unauthenticated mode)
+        return
 
 
 def _require(params: dict[str, Any], key: str) -> Any:
@@ -254,11 +361,17 @@ def _declare_dependencies(server: SidecarServer, run_id: str, env: Any) -> None:
 class SidecarServer:
     """Dispatches wire-protocol methods onto CONTINUUM's core operations."""
 
-    def __init__(self, database: str | None = None, *, storage: Storage | None = None) -> None:
+    def __init__(
+        self,
+        database: str | None = None,
+        *,
+        storage: Storage | None = None,
+        auth: SidecarAuth | None = None,
+    ) -> None:
         self.database = database or os.environ.get("CONTINUUM_DB") or "continuum.db"
         self.storage: Storage = storage or open_storage(self.database)
         self.adapter = GenericAgentAdapter(self.storage)
-        self.auth = SidecarAuth(os.environ.get("CONTINUUM_SERVE_TOKEN") or None)
+        self.auth = auth or SidecarAuth.from_environ()
 
     # -- core helpers (mirror ContinuumMCP) ---------------------------------- #
 
@@ -376,28 +489,27 @@ class SidecarServer:
             f"run {run_id!r} update retried {attempts} times without committing"
         )
 
-    def dispatch(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+    def dispatch(
+        self,
+        method: str,
+        params: dict[str, Any],
+        token: str | None = None,
+    ) -> dict[str, Any]:
         """Authenticate, then route to the handler for ``method``.
 
         The secret is required for every method, not just the ones in
-        ``MUTATING``. That is deliberate, and it is where the sidecar diverges
-        from the MCP server's mutating-only policy: the MCP server talks to a
-        client the user launched on their own machine, whereas any process that
-        can reach this pipe can speak the protocol. Reads are worth closing
-        because of what they return -- ``resume`` hands back the goal string,
-        ``list_actions`` the arguments and results of external side effects.
-        Gating those on the same secret costs nothing by default, since
-        ``CONTINUUM_SERVE_TOKEN`` unset disables authentication entirely.
-
-        A ``MUTATING``-only variant of this check used to exist here as an
-        unreferenced helper. Restoring it would open reads to unauthenticated
-        callers in exactly the deployments that bothered to set a secret, so the
-        policy is pinned by tests in ``tests/test_serve.py`` (issue #95).
+        ``MUTATING``. Calling confirm requires a dedicated confirm credential
+        so that agents holding normal client tokens cannot self-approve.
         """
         handler = _HANDLERS.get(method)
         if handler is None:
             raise MethodNotFound(method)
-        self.auth.verify(params.get("auth_token"))
+        if method == "confirm":
+            confirm_cred = token or params.get("confirm_token") or params.get("auth_token")
+            self.auth.verify_confirm(confirm_cred)
+        else:
+            client_cred = token or params.get("auth_token")
+            self.auth.verify(client_cred)
         return cast("dict[str, Any]", handler(self, params))
 
     # -- wire loop ---------------------------------------------------------- #
@@ -484,6 +596,7 @@ class SidecarHTTP:
                 if getattr(self, "close_connection", False):
                     self.send_header("Connection", "close")
                 self.send_header("Content-Type", "application/json")
+                self.send_header("Continuum-Version", "1.0")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -558,7 +671,42 @@ class SidecarHTTP:
 
                 An absent or zero-length body stays the empty JSON object, so a
                 method that needs no params is still callable with no body.
+
+                The read itself is bounded: a caller that declared a body it
+                stopped writing would hold this handler thread, and the write
+                transaction that thread opened, for as long as the socket stays
+                half-open. A monitoring feed that dies mid-batch is the expected
+                caller here, so the timeout is the difference between a dropped
+                connection and a wedged one (issue #1425).
                 """
+                old_timeout = self.connection.gettimeout()
+                self.connection.settimeout(SIDECAR_BODY_TIMEOUT_SECONDS)
+                try:
+                    return self._read_body_bounded()
+                except TimeoutError:
+                    # The client declared bytes it stopped sending. The rest may
+                    # still arrive, so where this body ends is unknown and the
+                    # socket cannot be kept alive for the next request.
+                    self.close_connection = True
+                    self._json(
+                        408,
+                        {"error": f"request body timed out after {SIDECAR_BODY_TIMEOUT_SECONDS}s"},
+                    )
+                    return None
+                except OSError:
+                    # The peer is gone: a feed that died mid-body. There is
+                    # nothing to deliver and nowhere to deliver it, so the
+                    # handler ends here instead of propagating a broken-pipe
+                    # traceback through the server. The thread is freed either
+                    # way; this is what keeps a dead feed off the durability
+                    # plane.
+                    self.close_connection = True
+                    return None
+                finally:
+                    self.connection.settimeout(old_timeout)
+
+            def _read_body_bounded(self) -> bytes | None:
+                """Read the body under the socket timeout :meth:`_read_body` sets."""
                 header = self.headers.get("Transfer-Encoding") or ""
                 encodings = {v.strip().lower() for v in header.split(",")}
                 if "chunked" in encodings:
@@ -623,7 +771,17 @@ class SidecarHTTP:
                         {"error": f"request body exceeds {MAX_SIDECAR_BODY_BYTES} bytes"},
                     )
                     return None
-                return self.rfile.read(length) if length else b"{}"
+                if not length:
+                    return b"{}"
+                body = self.rfile.read(length)
+                if len(body) != length:
+                    self.close_connection = True
+                    self._json(
+                        408,
+                        {"error": f"request body incomplete: {len(body)} of {length} bytes"},
+                    )
+                    return None
+                return body
 
             def do_POST(self) -> None:
                 """Route one POST body through the sidecar dispatch."""
@@ -633,6 +791,16 @@ class SidecarHTTP:
                     return  # the refusal is already on the wire
                 try:
                     params = _request_object(json.loads(raw))
+                except UnicodeDecodeError as exc:
+                    # A body that is not UTF-8 is not JSON, and decoding it is
+                    # what raises rather than the parser. Left alone it escapes
+                    # the handler and closes the connection with no answer at
+                    # all, which a monitoring feed reads as a sidecar that died
+                    # -- and it is the expected shape of a feed whose encoding
+                    # broke, so it is answered like any other unreadable body
+                    # (issue #1425).
+                    self._json(400, {"error": f"invalid JSON body: {exc}"})
+                    return
                 except json.JSONDecodeError as exc:
                     self._json(400, {"error": f"invalid JSON body: {exc}"})
                     return
@@ -642,27 +810,52 @@ class SidecarHTTP:
                     # handler and closed the connection unanswered (#582).
                     self._json(400, {"error": str(exc)})
                     return
+                header_token: str | None = None
+                auth_header = self.headers.get("Authorization")
+                if auth_header:
+                    scheme, _, token_val = auth_header.partition(" ")
+                    if scheme.lower() == "bearer" and token_val.strip():
+                        header_token = token_val.strip()
+
+                confirm_header = self.headers.get("X-Continuum-Confirm-Token")
+                if method == "confirm" and confirm_header and confirm_header.strip():
+                    header_token = confirm_header.strip()
+
                 try:
-                    result = sidecar_ref.dispatch(method, params)
+                    result = sidecar_ref.dispatch(method, params, token=header_token)
                 except MethodNotFound as exc:
-                    self._json(404, {"error": str(exc)})
+                    self._json(404, {"error": str(exc), "code": exc.code})
                     return
                 except NotAuthorized as exc:
-                    self._json(403, {"error": str(exc)})
+                    self._json(403, {"error": str(exc), "code": exc.code})
                     return
                 except BadParams as exc:
-                    self._json(400, {"error": str(exc)})
+                    self._json(400, {"error": str(exc), "code": exc.code})
                     return
                 except SidecarError as exc:
-                    self._json(500, {"error": str(exc)})
+                    self._json(500, {"error": str(exc), "code": exc.code})
                     return
                 except Exception as exc:  # storage errors (missing run etc.)
-                    self._json(500, {"error": str(exc)})
+                    self._json(500, {"error": str(exc), "code": "internal"})
                     return
                 self._json(200, result)
 
+            def do_GET(self) -> None:
+                """Route GET requests for health probes and OpenAPI schema."""
+                path = self.path.split("?")[0].rstrip("/")
+                if path in ("/healthz", "/readyz"):
+                    self._json(200, {"status": "ok", "version": "1.0"})
+                    return
+                if path in ("/openapi.json", "/spec"):
+                    from continuum.serve.openapi import get_openapi_spec
+
+                    self._json(200, get_openapi_spec())
+                    return
+                self._json(404, {"error": f"not found: {self.path}", "code": "not_found"})
+
         server = http.server.ThreadingHTTPServer((bind, port), Handler)
         self.httpd = server
+        self.bind = bind
         self.port = int(server.server_address[1])
         self._thread: threading.Thread | None = None
 
@@ -677,7 +870,8 @@ class SidecarHTTP:
 
     def shutdown(self) -> None:
         """Shut the HTTP server down and close it."""
-        self.httpd.shutdown()
+        if self._thread is not None and self._thread.is_alive():
+            self.httpd.shutdown()
         self.httpd.server_close()
 
 
@@ -1031,6 +1225,7 @@ def _h_reconcile_action(server: SidecarServer, params: dict[str, Any]) -> dict[s
     run_id = _require(params, "run_id")
     action_key = _require(params, "action_key")
     occurred = _require(params, "occurred")
+    complexity = params.get("complexity", "high")
     try:
         action = server._ledger(run_id).reconcile(
             action_key,
@@ -1038,6 +1233,8 @@ def _h_reconcile_action(server: SidecarServer, params: dict[str, Any]) -> dict[s
             external_id=params.get("external_id"),
             note=params.get("note", ""),
             consumed_inputs=params.get("consumed_inputs"),
+            reviewer="sidecar-operator",
+            complexity=complexity,
         )
     except ValueError as exc:
         raise BadParams(str(exc)) from exc
@@ -1093,6 +1290,51 @@ def _h_list_actions(server: SidecarServer, params: dict[str, Any]) -> dict[str, 
     }
 
 
+def _h_ingest_risks(server: SidecarServer, params: dict[str, Any]) -> dict[str, Any]:
+    """Ingest a batch of external risk-signal records, fail-open (issue #1425).
+
+    ``risks`` is a list of records -- objects the caller already parsed, raw
+    JSONL lines, or raw bytes -- and ``stream`` is the same content as one
+    newline-delimited string, which is what a feed speaking the wire directly
+    sends. Either may be omitted, and both may appear together. ``limit``
+    overrides the batch cap.
+
+    Every record lands or is dropped on its own, so the answer is always the
+    accounting and never an error: a torn line in the middle of a batch costs
+    exactly that line, and the well-formed one after it still lands. Only the
+    addressing of the batch can be refused, because a risk stream for a run that
+    does not exist has nowhere to go -- recording it would leave an event log
+    with no RUN_STARTED, which every projecting surface for that run would then
+    refuse -- and a caller error is not a stream fault.
+    """
+    run_id = _require(params, "run_id")
+    try:
+        server.storage.get_run(run_id)
+    except RunNotFound as exc:
+        raise BadParams(
+            f"unknown run {run_id!r}; a risk stream cannot create one. "
+            f"Start the run with record_progress first."
+        ) from exc
+    records: list[Any] = []
+    risks = params.get("risks")
+    if risks is not None:
+        if not isinstance(risks, list):
+            raise BadParams("'risks' must be a list of risk records")
+        records.extend(risks)
+    stream = params.get("stream")
+    if stream is not None:
+        if not isinstance(stream, str):
+            raise BadParams("'stream' must be a newline-delimited JSON string")
+        records.extend([line.rstrip("\r") for line in stream.split("\n")])
+    limit = params.get("limit")
+    if limit is None:
+        limit = DEFAULT_RISK_BATCH_LIMIT
+    elif not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
+        # bool is an int, and ``True`` as a limit would silently mean 1.
+        raise BadParams("'limit' must be a positive integer")
+    return ingest_risk_stream(server.storage, run_id, records, limit=limit)
+
+
 _HANDLERS: dict[str, Any] = {
     "record_progress": _h_record_progress,
     "checkpoint": _h_checkpoint,
@@ -1104,6 +1346,7 @@ _HANDLERS: dict[str, Any] = {
     "fail_action": _h_fail_action,
     "reconcile_action": _h_reconcile_action,
     "compensate_action": _h_compensate_action,
+    "ingest_risks": _h_ingest_risks,
     "list_actions": _h_list_actions,
 }
 
@@ -1127,5 +1370,6 @@ __all__ = [
     "MUTATING",
     "MAX_SIDECAR_BODY_BYTES",
     "SIDECAR_DRAIN_LIMIT_BYTES",
+    "SIDECAR_BODY_TIMEOUT_SECONDS",
     "list_methods",
 ]

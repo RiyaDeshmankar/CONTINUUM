@@ -1,7 +1,8 @@
 """Provenance DAG projector for claim-level causal graph (issue #552).
 
-Builds a read-only DAG from events where DECISION_CREATED and ACTION_RECORDED
-carry ``caused_by: list[event_id]`` edges. Nodes are hash-chained events of
+Builds a read-only DAG from events where EVIDENCE_ADDED, FINDING_ADDED,
+DECISION_CREATED and ACTION_RECORDED carry ``caused_by: list[event_id]``
+edges. Nodes are hash-chained events of
 types EVIDENCE_ADDED, FINDING_ADDED, DECISION_CREATED, ACTION_RECORDED.
 Edges are caller-declared, never inferred. The graph is a pure fold over
 events, so it survives compaction when the caller supplies archived rows.
@@ -14,7 +15,7 @@ Staleness propagation (issue #553) will later mark downstream nodes via BFS.
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from continuum.events import EventType
@@ -49,6 +50,7 @@ class ProvenanceNode:
     type: EventType
     origin: Origin
     status: StateStatus = StateStatus.VALID
+    invalidated_reason: str | None = None
     caused_by: tuple[str, ...] = ()
     payload: dict[str, Any] = field(default_factory=dict)
 
@@ -142,10 +144,45 @@ def build_provenance_graph(events: Any) -> ProvenanceGraph:
     events may have been written before validation).
 
     The fold is deterministic and hash-stable: same events yield same graph.
+
+    ``graph.nodes`` is keyed by ``event_id``, but an invalidation names the
+    *domain* id of the thing it voids (``decision_id`` / ``finding_id``), so
+    the fold keeps an index from domain id to the node that carries it and
+    invalidations resolve through it. Without the index the lookup compared
+    a domain id against ``event_id`` keys, never matched, and every
+    invalidation was silently dropped (issue #1850).
     """
     graph = ProvenanceGraph()
+    # Domain id -> event id of the node carrying it, so invalidations land on
+    # the node they mean to void instead of looking up a key that never
+    # existed.
+    domain_nodes: dict[str, str] = {}
     # First pass: nodes
     for ev in sorted(events, key=lambda e: e.sequence):
+        pld: dict[str, Any] = ev.payload if isinstance(ev.payload, dict) else {}
+        if ev.type == getattr(EventType, "DECISION_INVALIDATED", None):
+            dec_id = pld.get("decision_id")
+            node_id = domain_nodes.get(dec_id) if isinstance(dec_id, str) else None
+            if node_id is not None:
+                reason = pld.get("reason") or pld.get("invalidated_reason")
+                graph.nodes[node_id] = replace(
+                    graph.nodes[node_id],
+                    status=StateStatus.INVALID,
+                    invalidated_reason=str(reason) if reason is not None else None,
+                )
+            continue
+        elif ev.type == getattr(EventType, "FINDING_INVALIDATED", None):
+            find_id = pld.get("finding_id")
+            node_id = domain_nodes.get(find_id) if isinstance(find_id, str) else None
+            if node_id is not None:
+                reason = pld.get("reason") or pld.get("invalidated_reason")
+                graph.nodes[node_id] = replace(
+                    graph.nodes[node_id],
+                    status=StateStatus.INVALID,
+                    invalidated_reason=str(reason) if reason is not None else None,
+                )
+            continue
+
         if ev.type not in _NODE_TYPES:
             continue
         caused_by = ev.payload.get("caused_by") if isinstance(ev.payload, dict) else None
@@ -163,6 +200,16 @@ def build_provenance_graph(events: Any) -> ProvenanceGraph:
             payload=dict(ev.payload) if isinstance(ev.payload, dict) else {},
         )
         graph.add_node(node)
+        domain_id = (
+            pld.get("decision_id")
+            if ev.type == EventType.DECISION_CREATED
+            else pld.get("finding_id")
+            if ev.type == EventType.FINDING_ADDED
+            else None
+        )
+        if isinstance(domain_id, str) and domain_id:
+            domain_nodes[domain_id] = node.event_id
+
     # Second pass: edges
     for node in list(graph.nodes.values()):
         for parent_id in node.caused_by:
@@ -245,19 +292,40 @@ _ORIGIN_COLOR: dict[Origin, str] = {
 }
 
 
-def to_dot(graph: ProvenanceGraph) -> str:
-    """Emit Graphviz DOT with per-node Origin color (issue #554)."""
+def to_dot(graph: ProvenanceGraph, *, limit: int | None = None, offset: int = 0) -> str:
+    """Emit Graphviz DOT with per-node Origin color (issue #554).
+
+    ``limit``/``offset`` page the nodes in sequence order, mirroring the
+    CLI text listing (issue #597): only the page's nodes are emitted, and
+    an edge appears only when both endpoints are on the page. Paging is
+    display-only; the graph passed in is never mutated. With no paging
+    arguments the output is the full graph, byte-identical to the
+    pre-paging rendering. Invalid bounds raise ValueError, matching the
+    CLI refusal messages.
+    """
+    if limit is not None and limit < 1:
+        raise ValueError(f"--limit must be 1 or more (got {limit})")
+    if offset < 0:
+        raise ValueError(f"--offset must be 0 or more (got {offset})")
+    ordered = sorted(graph.nodes.values(), key=lambda n: n.sequence)
+    start = min(offset, len(ordered))
+    end = len(ordered) if limit is None else min(len(ordered), start + limit)
+    shown = ordered[start:end]
+    shown_ids = {node.event_id for node in shown}
     lines = ["digraph provenance {"]
     lines.append("  rankdir=LR;")
     lines.append("  node [shape=box, style=filled];")
-    for node in sorted(graph.nodes.values(), key=lambda n: n.sequence):
+    for node in shown:
         color = _ORIGIN_COLOR.get(node.origin, "white")
         label = f"{node.type.value}\\n{node.event_id[:8]}\\n{node.origin.value}"
         # Escape quotes in label
         label = label.replace('"', '\\"')
         lines.append(f'  "{node.event_id}" [label="{label}", fillcolor="{color}"];')
     for parent, children in graph.edges.items():
+        if parent not in shown_ids:
+            continue
         for child in children:
-            lines.append(f'  "{parent}" -> "{child}";')
+            if child in shown_ids:
+                lines.append(f'  "{parent}" -> "{child}";')
     lines.append("}")
     return "\n".join(lines)

@@ -18,6 +18,7 @@ from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -435,6 +436,22 @@ def test_an_empty_body_is_still_an_empty_mapping(db: str, gateway: str) -> None:
     status, body = _post_raw(gateway, "/v1/invoices", "")
     assert status == 403
     assert "key template" in body["reason"]
+
+
+def test_non_mapping_body_missing_template_field_is_refused(db: str, gateway: str) -> None:
+    """A non-object JSON body cannot satisfy a template with placeholders."""
+    claim(db, "invoice:seed")
+    status, body = _post_raw(gateway, "/v1/invoices", "[1, 2, 3]")
+    assert status == 403
+    assert "key template 'invoice:{id}' needs body field(s) ['id']" in body["reason"]
+
+
+def test_render_key_with_non_mapping_body() -> None:
+    """render_key resolves static templates and refuses missing fields on non-mappings."""
+    assert render_key("bulk-static", [1, 2, 3]) == "bulk-static"
+    assert render_key("bulk-static", None) == "bulk-static"
+    with pytest.raises(GatewayConfigError, match="needs body field"):
+        render_key("invoice:{id}", [1, 2, 3])
 
 
 # --- CLI ---------------------------------------------------------------------- #
@@ -1196,6 +1213,36 @@ def test_load_gateway_tenant_reads_tenant_id(tmp_path: Path) -> None:
     assert load_gateway_tenant(cfg_plain) == "tenant_beta"
 
 
+def test_load_gateway_tenant_missing_file_returns_none(tmp_path: Path) -> None:
+    """An absent gateway config means no bound tenant (#2262)."""
+    assert load_gateway_tenant(tmp_path / "missing.json") is None
+
+
+def test_load_gateway_tenant_invalid_json_returns_none(tmp_path: Path) -> None:
+    """A gateway config that is not valid JSON means no bound tenant (#2262)."""
+    cfg = tmp_path / "gateway.json"
+    cfg.write_text("{not json", encoding="utf-8")
+    assert load_gateway_tenant(cfg) is None
+
+
+def test_load_gateway_tenant_non_object_root_returns_none(tmp_path: Path) -> None:
+    """A gateway config whose root is not an object means no bound tenant (#2262)."""
+    cfg = tmp_path / "gateway.json"
+    cfg.write_text(json.dumps(["not", "an", "object"]), encoding="utf-8")
+    assert load_gateway_tenant(cfg) is None
+
+
+def test_load_gateway_tenant_blank_or_non_string_bound_returns_none(tmp_path: Path) -> None:
+    """A blank or non-string bound tenant is the same as no bound tenant (#2262)."""
+    blank = tmp_path / "gateway_blank.json"
+    blank.write_text(json.dumps({"bound_tenant": "   "}), encoding="utf-8")
+    assert load_gateway_tenant(blank) is None
+
+    numeric = tmp_path / "gateway_numeric.json"
+    numeric.write_text(json.dumps({"bound_tenant": 7}), encoding="utf-8")
+    assert load_gateway_tenant(numeric) is None
+
+
 def test_gateway_cli_tenant_flag() -> None:
     """CLI parser accepts --tenant option for gateway command (#1415)."""
     from continuum.cli.main import build_parser
@@ -1504,6 +1551,1222 @@ def test_cmd_gateway_runs_with_tenant_flag(tmp_path: Path) -> None:
             code = cmd_gateway(args, store, out, err)
             assert code == 0
             assert mock_server.call_args.kwargs["bound_tenant"] == "tenant_cli_override"
+
+
+def test_cmd_daemon_runs_with_storage_none(tmp_path: Path) -> None:
+    """cmd_daemon handles storage=None when invoked from CLI dispatch (#1603)."""
+    import argparse
+    import io
+    from unittest.mock import patch
+
+    from continuum.cli.main import cmd_daemon
+
+    cfg = tmp_path / "gateway.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "upstreams": [
+                    {
+                        "host": "api.example.com",
+                        "action_type": "send",
+                        "key_template": "key:{id}",
+                    }
+                ]
+            }
+        )
+    )
+    args = argparse.Namespace(
+        config=str(cfg),
+        tenant=None,
+        run_id=None,
+        db=str(tmp_path / "absent.db"),
+        port=8765,
+        detach=False,
+        pid_file=None,
+    )
+    out = io.StringIO()
+    err = io.StringIO()
+    with patch("continuum.gateway.GatewayServer") as mock_server, patch("signal.signal"):
+        mock_server.return_value.serve_forever.return_value = None
+        mock_server.return_value.port = 8765
+        code = cmd_daemon(args, None, out, err)
+        assert code == 0
+        assert mock_server.call_args.args[1] is None
+
+
+def test_cmd_daemon_resolves_active_run_when_storage_none(tmp_path: Path) -> None:
+    """cmd_daemon resolves active run from existing db when storage is None (#1603)."""
+    import argparse
+    import io
+    from unittest.mock import patch
+
+    from continuum.cli.main import cmd_daemon
+
+    cfg = tmp_path / "gateway.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "upstreams": [
+                    {
+                        "host": "api.example.com",
+                        "action_type": "send",
+                        "key_template": "key:{id}",
+                    }
+                ]
+            }
+        )
+    )
+    db_path = str(tmp_path / "existing.db")
+    with SQLiteStorage(db_path) as store:
+        store.create_run(Run(run_id="active_daemon_run", goal="g"))
+        store.append_event("active_daemon_run", EventType.RUN_STARTED, {"goal": "g"})
+
+    args = argparse.Namespace(
+        config=str(cfg),
+        tenant=None,
+        run_id=None,
+        db=db_path,
+        port=8765,
+        detach=False,
+        pid_file=None,
+    )
+    out = io.StringIO()
+    err = io.StringIO()
+    with patch("continuum.gateway.GatewayServer") as mock_server, patch("signal.signal"):
+        mock_server.return_value.serve_forever.return_value = None
+        mock_server.return_value.port = 8765
+        code = cmd_daemon(args, None, out, err)
+        assert code == 0
+        assert mock_server.call_args.args[1] == "active_daemon_run"
+
+
+def _daemon_args(cfg: Path, db: str, tmp_path: Path) -> Any:
+    import argparse
+
+    return argparse.Namespace(
+        config=str(cfg),
+        tenant=None,
+        run_id=None,
+        db=db,
+        port=8765,
+        detach=False,
+        pid_file=None,
+    )
+
+
+def _daemon_gateway_cfg(tmp_path: Path) -> Path:
+    cfg = tmp_path / "gateway.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "upstreams": [
+                    {
+                        "host": "api.example.com",
+                        "action_type": "send",
+                        "key_template": "key:{id}",
+                    }
+                ]
+            }
+        )
+    )
+    return cfg
+
+
+def test_cmd_daemon_probes_active_run_for_server_backed_urls(tmp_path: Path) -> None:
+    """The active-run probe reaches server-backed URLs, not just files (#1855).
+
+    A Postgres DSN has no file to stat, so gating the probe on
+    `Path(dsn).exists()` silently skipped it and the daemon bound with
+    `run_id=None` even when the run was alive.
+    """
+    import io
+    from unittest.mock import MagicMock, patch
+
+    from continuum.cli.main import cmd_daemon
+
+    cfg = _daemon_gateway_cfg(tmp_path)
+    db = "postgresql://continuum:continuum@localhost:5432/continuum"
+    args = _daemon_args(cfg, db, tmp_path)
+    out = io.StringIO()
+    err = io.StringIO()
+    with (
+        patch("continuum.gateway.GatewayServer") as mock_server,
+        patch("continuum.cli.main.open_storage") as mock_open,
+        patch("signal.signal"),
+    ):
+        mock_store = MagicMock()
+        mock_store.get_active_run.return_value = Run(run_id="pg_active_run", goal="g")
+        mock_open.return_value = mock_store
+        mock_server.return_value.serve_forever.return_value = None
+        mock_server.return_value.port = 8765
+        code = cmd_daemon(args, None, out, err)
+        assert code == 0
+        mock_open.assert_called_once_with(db)
+        mock_store.close.assert_called_once()
+        assert mock_server.call_args.args[1] == "pg_active_run"
+        assert "failed to probe active run" not in err.getvalue()
+
+
+def test_cmd_daemon_probe_failure_warns_instead_of_dying(tmp_path: Path) -> None:
+    """A server-backed probe that fails warns and keeps starting (#1855).
+
+    The missing-psycopg and unreachable-host failures both surface as
+    RuntimeError; the probe is diagnostic, so either one must print a warning
+    and leave run_id unset rather than abort the daemon launch.
+    """
+    import io
+    from unittest.mock import patch
+
+    from continuum.cli.main import cmd_daemon
+
+    cfg = _daemon_gateway_cfg(tmp_path)
+    db = "postgresql://continuum:continuum@db.invalid:5432/continuum"
+    args = _daemon_args(cfg, db, tmp_path)
+    out = io.StringIO()
+    err = io.StringIO()
+    with (
+        patch("continuum.gateway.GatewayServer") as mock_server,
+        patch("continuum.cli.main.open_storage") as mock_open,
+        patch("signal.signal"),
+    ):
+        mock_open.side_effect = RuntimeError(
+            "could not connect to PostgreSQL at 'postgresql://...': connection refused"
+        )
+        mock_server.return_value.serve_forever.return_value = None
+        mock_server.return_value.port = 8765
+        code = cmd_daemon(args, None, out, err)
+        assert code == 0
+        assert "failed to probe active run" in err.getvalue()
+        assert mock_server.call_args.args[1] is None
+
+
+def test_detached_startup_timeout_is_realistic_and_overridable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The detached readiness deadline defaults to 5s, not 500ms (#1855).
+
+    Half a second is routinely exceeded by Python startup alone on Windows, so
+    a healthy child was reported as started before it had bound. The default
+    is now five seconds, overridable through the environment for tests.
+    """
+    from continuum.cli.main import _detached_startup_timeout
+
+    monkeypatch.delenv("CONTINUUM_DAEMON_STARTUP_TIMEOUT_S", raising=False)
+    assert _detached_startup_timeout() == 5.0
+
+    monkeypatch.setenv("CONTINUUM_DAEMON_STARTUP_TIMEOUT_S", "9.5")
+    assert _detached_startup_timeout() == 9.5
+
+    monkeypatch.setenv("CONTINUUM_DAEMON_STARTUP_TIMEOUT_S", "not-a-number")
+    assert _detached_startup_timeout() == 5.0
+
+    monkeypatch.setenv("CONTINUUM_DAEMON_STARTUP_TIMEOUT_S", "0")
+    assert _detached_startup_timeout() == pytest.approx(0.05)
+
+
+def test_cmd_daemon_detach_without_os_fork(tmp_path: Path) -> None:
+    """cmd_daemon detach spawns background process when os.fork is unavailable (#1603)."""
+    import argparse
+    import io
+    import os
+    from unittest.mock import MagicMock, patch
+
+    from continuum.cli.main import build_parser, cmd_daemon
+
+    cfg = tmp_path / "gateway.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "upstreams": [
+                    {
+                        "host": "api.example.com",
+                        "action_type": "send",
+                        "key_template": "key:{id}",
+                    }
+                ]
+            }
+        )
+    )
+    pid_file = tmp_path / "daemon.pid"
+    args = argparse.Namespace(
+        config=str(cfg),
+        tenant=None,
+        run_id="run_123",
+        db=str(tmp_path / "test.db"),
+        port=8765,
+        detach=True,
+        pid_file=str(pid_file),
+    )
+    out = io.StringIO()
+    err = io.StringIO()
+
+    mock_proc = MagicMock()
+    mock_proc.pid = 99999
+
+    orig_fork = getattr(os, "fork", None)
+    if hasattr(os, "fork"):
+        delattr(os, "fork")
+    try:
+        with patch("subprocess.Popen", return_value=mock_proc) as mock_popen:
+            code = cmd_daemon(args, None, out, err)
+            assert code == 0
+            assert mock_popen.called
+            assert pid_file.read_text(encoding="utf-8") == "99999"
+            out_val = out.getvalue()
+            assert "CONTINUUM daemon started (pid 99999)" in out_val
+            assert str(pid_file) in out_val
+
+            # Validate child command against CLI parser
+            child_argv = mock_popen.call_args.args[0]
+            daemon_idx = child_argv.index("daemon")
+            parsed = build_parser().parse_args(child_argv[daemon_idx:])
+            assert parsed.port == 8765
+            assert parsed.pid_file == str(pid_file)
+            assert parsed.run_id == "run_123"
+            assert parsed.detach is False
+            assert parsed.write_pid is True
+    finally:
+        if orig_fork is not None:
+            setattr(os, "fork", orig_fork)  # noqa: B010
+
+
+def test_main_daemon_invocation_end_to_end(tmp_path: Path) -> None:
+    """main(['daemon', ...]) runs without AttributeError when storage is None (#1603)."""
+    import io
+    from unittest.mock import patch
+
+    from continuum.cli.main import main
+
+    cfg = tmp_path / "gateway.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "upstreams": [
+                    {
+                        "host": "api.example.com",
+                        "action_type": "send",
+                        "key_template": "key:{id}",
+                    }
+                ]
+            }
+        )
+    )
+    out = io.StringIO()
+    err = io.StringIO()
+    with patch("continuum.gateway.GatewayServer") as mock_server, patch("signal.signal"):
+        mock_server.return_value.serve_forever.return_value = None
+        mock_server.return_value.port = 8765
+        code = main(["daemon", "--config", str(cfg), "--port", "8765"], out=out, err=err)
+        assert code == 0
+
+
+def test_cmd_daemon_foreground_does_not_delete_foreign_or_stale_pid_file(tmp_path: Path) -> None:
+    """Foreground daemon never deletes an existing PID file it did not write (#1640)."""
+    import argparse
+    import io
+    from unittest.mock import patch
+
+    from continuum.cli.main import cmd_daemon
+
+    cfg = tmp_path / "gateway.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "upstreams": [
+                    {
+                        "host": "api.example.com",
+                        "action_type": "send",
+                        "key_template": "key:{id}",
+                    }
+                ]
+            }
+        )
+    )
+    stale_pid = tmp_path / "stale.pid"
+    stale_pid.write_text("12345", encoding="utf-8")
+
+    args = argparse.Namespace(
+        config=str(cfg),
+        tenant=None,
+        run_id=None,
+        db=str(tmp_path / "test.db"),
+        port=8765,
+        detach=False,
+        pid_file=str(stale_pid),
+    )
+    out = io.StringIO()
+    err = io.StringIO()
+    with patch("continuum.gateway.GatewayServer") as mock_server, patch("signal.signal"):
+        mock_server.return_value.serve_forever.return_value = None
+        mock_server.return_value.port = 8765
+        code = cmd_daemon(args, None, out, err)
+        assert code == 0
+
+    assert stale_pid.exists()
+    assert stale_pid.read_text(encoding="utf-8") == "12345"
+
+
+def test_cmd_daemon_child_unlinks_own_pid_file_on_exit(tmp_path: Path) -> None:
+    """A daemon cleanly unlinks a PID file when the PID matches its own (#1640)."""
+    import argparse
+    import io
+    import os
+    from unittest.mock import patch
+
+    from continuum.cli.main import cmd_daemon
+
+    cfg = tmp_path / "gateway.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "upstreams": [
+                    {
+                        "host": "api.example.com",
+                        "action_type": "send",
+                        "key_template": "key:{id}",
+                    }
+                ]
+            }
+        )
+    )
+    pid_file = tmp_path / "own.pid"
+    pid_file.write_text(str(os.getpid()), encoding="utf-8")
+
+    args = argparse.Namespace(
+        config=str(cfg),
+        tenant=None,
+        run_id=None,
+        db=str(tmp_path / "test.db"),
+        port=8765,
+        detach=False,
+        pid_file=str(pid_file),
+    )
+    out = io.StringIO()
+    err = io.StringIO()
+    with patch("continuum.gateway.GatewayServer") as mock_server, patch("signal.signal"):
+        mock_server.return_value.serve_forever.return_value = None
+        mock_server.return_value.port = 8765
+        code = cmd_daemon(args, None, out, err)
+        assert code == 0
+
+    assert not pid_file.exists()
+
+
+def test_cmd_daemon_write_pid_writes_and_cleans_up(tmp_path: Path) -> None:
+    """--write-pid writes current process PID and unlinks on shutdown (#1640)."""
+    import argparse
+    import io
+    import os
+    from unittest.mock import patch
+
+    from continuum.cli.main import cmd_daemon
+
+    cfg = tmp_path / "gateway.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "upstreams": [
+                    {
+                        "host": "api.example.com",
+                        "action_type": "send",
+                        "key_template": "key:{id}",
+                    }
+                ]
+            }
+        )
+    )
+    pid_file = tmp_path / "child.pid"
+
+    args = argparse.Namespace(
+        config=str(cfg),
+        tenant=None,
+        run_id=None,
+        db=str(tmp_path / "test.db"),
+        port=8765,
+        detach=False,
+        pid_file=str(pid_file),
+        write_pid=True,
+    )
+    out = io.StringIO()
+    err = io.StringIO()
+    with patch("continuum.gateway.GatewayServer") as mock_server, patch("signal.signal"):
+
+        def fake_serve() -> None:
+            assert pid_file.exists()
+            assert pid_file.read_text(encoding="utf-8") == str(os.getpid())
+
+        mock_server.return_value.serve_forever.side_effect = fake_serve
+        mock_server.return_value.port = 8765
+        code = cmd_daemon(args, None, out, err)
+        assert code == 0
+
+    assert not pid_file.exists()
+
+
+def test_cmd_daemon_corrupt_database_probe_warns(tmp_path: Path) -> None:
+    """cmd_daemon warns when probing an unreadable or corrupt db without crashing (#1640)."""
+    import argparse
+    import io
+    from unittest.mock import patch
+
+    from continuum.cli.main import cmd_daemon
+
+    cfg = tmp_path / "gateway.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "upstreams": [
+                    {
+                        "host": "api.example.com",
+                        "action_type": "send",
+                        "key_template": "key:{id}",
+                    }
+                ]
+            }
+        )
+    )
+    corrupt_db = tmp_path / "corrupt.db"
+    corrupt_db.write_bytes(b"garbage not a valid sqlite database header")
+
+    args = argparse.Namespace(
+        config=str(cfg),
+        tenant=None,
+        run_id=None,
+        db=str(corrupt_db),
+        port=8765,
+        detach=False,
+        pid_file=None,
+    )
+    out = io.StringIO()
+    err = io.StringIO()
+    with patch("continuum.gateway.GatewayServer") as mock_server, patch("signal.signal"):
+        mock_server.return_value.serve_forever.return_value = None
+        mock_server.return_value.port = 8765
+        code = cmd_daemon(args, None, out, err)
+        assert code == 0
+        assert mock_server.call_args.args[1] is None
+        assert "warning: failed to probe active run" in err.getvalue()
+
+
+def test_cmd_daemon_detach_windows_creationflags(tmp_path: Path) -> None:
+    """Windows detach passes DETACHED_PROCESS and CREATE_NEW_PROCESS_GROUP flags (#1640)."""
+    import argparse
+    import io
+    import os
+    from unittest.mock import MagicMock, patch
+
+    from continuum.cli.main import cmd_daemon
+
+    cfg = tmp_path / "gateway.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "upstreams": [
+                    {
+                        "host": "api.example.com",
+                        "action_type": "send",
+                        "key_template": "key:{id}",
+                    }
+                ]
+            }
+        )
+    )
+    pid_file = tmp_path / "daemon.pid"
+    args = argparse.Namespace(
+        config=str(cfg),
+        tenant=None,
+        run_id="run_123",
+        db=str(tmp_path / "test.db"),
+        port=8765,
+        detach=True,
+        pid_file=str(pid_file),
+    )
+    out = io.StringIO()
+    err = io.StringIO()
+
+    mock_proc = MagicMock()
+    mock_proc.pid = 88888
+
+    orig_fork = getattr(os, "fork", None)
+    if hasattr(os, "fork"):
+        delattr(os, "fork")
+    try:
+        with (
+            patch("sys.platform", "win32"),
+            patch("subprocess.Popen", return_value=mock_proc) as mock_popen,
+        ):
+            code = cmd_daemon(args, None, out, err)
+            assert code == 0
+            call_flags = mock_popen.call_args.kwargs.get("creationflags", 0)
+            expected_flags = 0x00000008 | 0x00000200
+            assert call_flags == expected_flags
+    finally:
+        if orig_fork is not None:
+            setattr(os, "fork", orig_fork)  # noqa: B010
+
+
+def test_cmd_daemon_detach_occupied_port_fails(tmp_path: Path) -> None:
+    """cmd_daemon --detach fails when requested port cannot be bound (#1640)."""
+    import argparse
+    import io
+    import os
+    import socket
+    from unittest.mock import patch
+
+    from continuum.cli.main import cmd_daemon
+
+    cfg = tmp_path / "gateway.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "upstreams": [
+                    {
+                        "host": "api.example.com",
+                        "action_type": "send",
+                        "key_template": "key:{id}",
+                    }
+                ]
+            }
+        )
+    )
+    pid_file = tmp_path / "daemon.pid"
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as occupied:
+        occupied.bind(("127.0.0.1", 0))
+        port = int(occupied.getsockname()[1])
+
+        args = argparse.Namespace(
+            config=str(cfg),
+            tenant=None,
+            run_id="run_123",
+            db=str(tmp_path / "test.db"),
+            port=port,
+            detach=True,
+            pid_file=str(pid_file),
+        )
+        out = io.StringIO()
+        err = io.StringIO()
+
+        orig_fork = getattr(os, "fork", None)
+        if hasattr(os, "fork"):
+            delattr(os, "fork")
+        try:
+            with patch("subprocess.Popen") as mock_popen:
+                code = cmd_daemon(args, None, out, err)
+                assert code != 0
+                assert "error: cannot bind to" in err.getvalue()
+                assert not mock_popen.called
+                assert not pid_file.exists()
+        finally:
+            if orig_fork is not None:
+                setattr(os, "fork", orig_fork)  # noqa: B010
+
+
+def test_cmd_daemon_detach_readonly_pid_file_fails(tmp_path: Path) -> None:
+    """cmd_daemon --detach fails cleanly when pid_file cannot be written (#1640)."""
+    import argparse
+    import io
+    import os
+    from unittest.mock import patch
+
+    from continuum.cli.main import cmd_daemon
+
+    cfg = tmp_path / "gateway.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "upstreams": [
+                    {
+                        "host": "api.example.com",
+                        "action_type": "send",
+                        "key_template": "key:{id}",
+                    }
+                ]
+            }
+        )
+    )
+    pid_file = tmp_path / "not_a_dir" / "nested" / "daemon.pid"
+    (tmp_path / "not_a_dir").write_text("file_not_dir", encoding="utf-8")
+
+    args = argparse.Namespace(
+        config=str(cfg),
+        tenant=None,
+        run_id="run_123",
+        db=str(tmp_path / "test.db"),
+        port=8765,
+        detach=True,
+        pid_file=str(pid_file),
+    )
+    out = io.StringIO()
+    err = io.StringIO()
+
+    orig_fork = getattr(os, "fork", None)
+    if hasattr(os, "fork"):
+        delattr(os, "fork")
+    try:
+        with patch("subprocess.Popen") as mock_popen:
+            code = cmd_daemon(args, None, out, err)
+            assert code != 0
+            assert "error: cannot write pid file" in err.getvalue()
+            assert not mock_popen.called
+    finally:
+        if orig_fork is not None:
+            setattr(os, "fork", orig_fork)  # noqa: B010
+
+
+def test_cmd_daemon_detach_early_exit_fails(tmp_path: Path) -> None:
+    """cmd_daemon --detach fails and unlinks pid_file when child exits immediately (#1640)."""
+    import argparse
+    import io
+    import os
+    from unittest.mock import MagicMock, patch
+
+    from continuum.cli.main import cmd_daemon
+
+    cfg = tmp_path / "gateway.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "upstreams": [
+                    {
+                        "host": "api.example.com",
+                        "action_type": "send",
+                        "key_template": "key:{id}",
+                    }
+                ]
+            }
+        )
+    )
+    pid_file = tmp_path / "daemon.pid"
+    args = argparse.Namespace(
+        config=str(cfg),
+        tenant=None,
+        run_id="run_123",
+        db=str(tmp_path / "test.db"),
+        port=8765,
+        detach=True,
+        pid_file=str(pid_file),
+    )
+    out = io.StringIO()
+    err = io.StringIO()
+
+    mock_proc = MagicMock()
+    mock_proc.pid = 99999
+    mock_proc.wait.return_value = 1
+
+    orig_fork = getattr(os, "fork", None)
+    if hasattr(os, "fork"):
+        delattr(os, "fork")
+    try:
+        with patch("subprocess.Popen", return_value=mock_proc):
+            code = cmd_daemon(args, None, out, err)
+            assert code != 0
+            assert "error: daemon exited during startup (code 1)" in err.getvalue()
+            assert not pid_file.exists()
+    finally:
+        if orig_fork is not None:
+            setattr(os, "fork", orig_fork)  # noqa: B010
+
+
+def test_cmd_daemon_detach_port_zero_fails_on_non_fork(tmp_path: Path) -> None:
+    """cmd_daemon --detach with --port 0 fails on non-fork platforms (#1669)."""
+    import argparse
+    import io
+    import os
+    from unittest.mock import patch
+
+    from continuum.cli.main import cmd_daemon
+
+    cfg = tmp_path / "gateway.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "upstreams": [
+                    {
+                        "host": "api.example.com",
+                        "action_type": "send",
+                        "key_template": "key:{id}",
+                    }
+                ]
+            }
+        )
+    )
+    args = argparse.Namespace(
+        config=str(cfg),
+        tenant=None,
+        run_id="run_123",
+        db=str(tmp_path / "test.db"),
+        port=0,
+        detach=True,
+        pid_file=str(tmp_path / "daemon.pid"),
+    )
+    out = io.StringIO()
+    err = io.StringIO()
+
+    orig_fork = getattr(os, "fork", None)
+    if hasattr(os, "fork"):
+        delattr(os, "fork")
+    try:
+        with patch("subprocess.Popen") as mock_popen:
+            code = cmd_daemon(args, None, out, err)
+            assert code != 0
+            assert "error: --detach requires an explicit --port" in err.getvalue()
+            assert not mock_popen.called
+    finally:
+        if orig_fork is not None:
+            setattr(os, "fork", orig_fork)  # noqa: B010
+
+
+def test_cmd_daemon_detach_child_writes_pid_reporting(tmp_path: Path) -> None:
+    """Non-fork detach adopts the child's recorded PID without overwriting it (#1669)."""
+    import argparse
+    import io
+    import os
+    from unittest.mock import MagicMock, patch
+
+    from continuum.cli.main import cmd_daemon
+
+    cfg = tmp_path / "gateway.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "upstreams": [
+                    {
+                        "host": "api.example.com",
+                        "action_type": "send",
+                        "key_template": "key:{id}",
+                    }
+                ]
+            }
+        )
+    )
+    pid_file = tmp_path / "daemon.pid"
+    args = argparse.Namespace(
+        config=str(cfg),
+        tenant=None,
+        run_id="run_123",
+        db=str(tmp_path / "test.db"),
+        port=8765,
+        detach=True,
+        pid_file=str(pid_file),
+    )
+    out = io.StringIO()
+    err = io.StringIO()
+
+    mock_proc = MagicMock()
+    mock_proc.pid = 99999
+    mock_proc.poll.return_value = None
+
+    def fake_popen(*_args: Any, **_kwargs: Any) -> MagicMock:
+        pid_file.write_text("77777", encoding="utf-8")
+        return mock_proc
+
+    orig_fork = getattr(os, "fork", None)
+    if hasattr(os, "fork"):
+        delattr(os, "fork")
+    try:
+        with patch("subprocess.Popen", side_effect=fake_popen):
+            code = cmd_daemon(args, None, out, err)
+            assert code == 0
+            assert pid_file.read_text(encoding="utf-8") == "77777"
+            assert "CONTINUUM daemon started (pid 77777)" in out.getvalue()
+    finally:
+        if orig_fork is not None:
+            setattr(os, "fork", orig_fork)  # noqa: B010
+
+
+def test_cmd_daemon_detach_early_exit_preserves_foreign_pid(tmp_path: Path) -> None:
+    """Early exit of a non-fork child preserves a foreign PID file (#1669)."""
+    import argparse
+    import io
+    import os
+    from unittest.mock import MagicMock, patch
+
+    from continuum.cli.main import cmd_daemon
+
+    cfg = tmp_path / "gateway.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "upstreams": [
+                    {
+                        "host": "api.example.com",
+                        "action_type": "send",
+                        "key_template": "key:{id}",
+                    }
+                ]
+            }
+        )
+    )
+    pid_file = tmp_path / "daemon.pid"
+    pid_file.write_text("12345", encoding="utf-8")
+
+    args = argparse.Namespace(
+        config=str(cfg),
+        tenant=None,
+        run_id="run_123",
+        db=str(tmp_path / "test.db"),
+        port=8765,
+        detach=True,
+        pid_file=str(pid_file),
+    )
+    out = io.StringIO()
+    err = io.StringIO()
+
+    mock_proc = MagicMock()
+    mock_proc.pid = 99999
+    mock_proc.wait.return_value = 1
+    mock_proc.poll.return_value = 1
+
+    orig_fork = getattr(os, "fork", None)
+    if hasattr(os, "fork"):
+        delattr(os, "fork")
+    try:
+        with patch("subprocess.Popen", return_value=mock_proc):
+            code = cmd_daemon(args, None, out, err)
+            assert code != 0
+            assert "error: daemon exited during startup (code 1)" in err.getvalue()
+            assert pid_file.exists()
+            assert pid_file.read_text(encoding="utf-8") == "12345"
+    finally:
+        if orig_fork is not None:
+            setattr(os, "fork", orig_fork)  # noqa: B010
+
+
+def test_cmd_daemon_detach_log_file_oserror_falls_back_to_devnull(tmp_path: Path) -> None:
+    """Non-fork detach falls back to DEVNULL if opening the log file fails (#1669)."""
+    import argparse
+    import builtins
+    import io
+    import os
+    import subprocess
+    from unittest.mock import MagicMock, patch
+
+    from continuum.cli.main import cmd_daemon
+
+    cfg = tmp_path / "gateway.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "upstreams": [
+                    {
+                        "host": "api.example.com",
+                        "action_type": "send",
+                        "key_template": "key:{id}",
+                    }
+                ]
+            }
+        )
+    )
+    pid_file = tmp_path / "daemon.pid"
+    args = argparse.Namespace(
+        config=str(cfg),
+        tenant=None,
+        run_id="run_123",
+        db=str(tmp_path / "test.db"),
+        port=8765,
+        detach=True,
+        pid_file=str(pid_file),
+    )
+    out = io.StringIO()
+    err = io.StringIO()
+
+    mock_proc = MagicMock()
+    mock_proc.pid = 99999
+    mock_proc.poll.return_value = None
+
+    orig_open = builtins.open
+
+    def mock_open(file, *args: Any, **kwargs: Any) -> Any:
+        if str(file).endswith(".log"):
+            raise OSError("disk read-only")
+        return orig_open(file, *args, **kwargs)
+
+    orig_fork = getattr(os, "fork", None)
+    if hasattr(os, "fork"):
+        delattr(os, "fork")
+    try:
+        with (
+            patch("builtins.open", side_effect=mock_open),
+            patch("subprocess.Popen", return_value=mock_proc) as mock_popen,
+        ):
+            code = cmd_daemon(args, None, out, err)
+            assert code == 0
+            assert mock_popen.call_args.kwargs["stdout"] is subprocess.DEVNULL
+    finally:
+        if orig_fork is not None:
+            setattr(os, "fork", orig_fork)  # noqa: B010
+
+
+def test_cmd_daemon_detach_spawn_oserror_fails_cleanly(tmp_path: Path) -> None:
+    """Non-fork detach prints error when process spawning raises OSError (#1669)."""
+    import argparse
+    import io
+    import os
+    from unittest.mock import patch
+
+    from continuum.cli.main import cmd_daemon
+
+    cfg = tmp_path / "gateway.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "upstreams": [
+                    {
+                        "host": "api.example.com",
+                        "action_type": "send",
+                        "key_template": "key:{id}",
+                    }
+                ]
+            }
+        )
+    )
+    pid_file = tmp_path / "daemon.pid"
+    args = argparse.Namespace(
+        config=str(cfg),
+        tenant=None,
+        run_id="run_123",
+        db=str(tmp_path / "test.db"),
+        port=8765,
+        detach=True,
+        pid_file=str(pid_file),
+    )
+    out = io.StringIO()
+    err = io.StringIO()
+
+    orig_fork = getattr(os, "fork", None)
+    if hasattr(os, "fork"):
+        delattr(os, "fork")
+    try:
+        with patch("subprocess.Popen", side_effect=OSError("spawn failed")):
+            code = cmd_daemon(args, None, out, err)
+            assert code != 0
+            assert "error: failed to spawn daemon process: spawn failed" in err.getvalue()
+    finally:
+        if orig_fork is not None:
+            setattr(os, "fork", orig_fork)  # noqa: B010
+
+
+def test_cmd_daemon_unlink_pid_file_invalid_utf8_does_not_crash(tmp_path: Path) -> None:
+    """Invalid UTF-8 in a pid_file does not raise during shutdown (#1669)."""
+    import argparse
+    import io
+    from unittest.mock import MagicMock, patch
+
+    from continuum.cli.main import cmd_daemon
+
+    cfg = tmp_path / "gateway.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "upstreams": [
+                    {
+                        "host": "api.example.com",
+                        "action_type": "send",
+                        "key_template": "key:{id}",
+                    }
+                ]
+            }
+        )
+    )
+    pid_file = tmp_path / "daemon.pid"
+    pid_file.write_bytes(b"\xff\xfe\x00\x01\x80")
+
+    args = argparse.Namespace(
+        config=str(cfg),
+        tenant=None,
+        run_id="run_123",
+        db=str(tmp_path / "test.db"),
+        port=8765,
+        detach=False,
+        pid_file=str(pid_file),
+    )
+    out = io.StringIO()
+    err = io.StringIO()
+
+    mock_server = MagicMock()
+    mock_server.port = 8765
+
+    with (
+        patch("signal.signal"),
+        patch("continuum.gateway.GatewayServer", return_value=mock_server),
+        patch.object(mock_server, "serve_forever", side_effect=KeyboardInterrupt),
+    ):
+        code = cmd_daemon(args, None, out, err)
+        assert code == 0
+        assert pid_file.exists()
+        assert pid_file.read_bytes() == b"\xff\xfe\x00\x01\x80"
+
+
+def test_cmd_daemon_detach_ignores_stale_pid_file(tmp_path: Path) -> None:
+    """Detached daemon startup ignores a stale PID file from an earlier run (#1669)."""
+    import argparse
+    import io
+    import os
+    import subprocess
+    from unittest.mock import MagicMock, patch
+
+    from continuum.cli.main import cmd_daemon
+
+    cfg = tmp_path / "gateway.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "upstreams": [
+                    {
+                        "host": "api.example.com",
+                        "action_type": "send",
+                        "key_template": "key:{id}",
+                    }
+                ]
+            }
+        )
+    )
+    pid_file = tmp_path / "daemon.pid"
+    pid_file.write_text("12345", encoding="utf-8")
+
+    args = argparse.Namespace(
+        config=str(cfg),
+        tenant=None,
+        run_id="run_123",
+        db=str(tmp_path / "test.db"),
+        port=8765,
+        detach=True,
+        pid_file=str(pid_file),
+    )
+    out = io.StringIO()
+    err = io.StringIO()
+
+    mock_proc = MagicMock()
+    mock_proc.pid = 99999
+    mock_proc.poll.return_value = None
+    mock_proc.wait.side_effect = subprocess.TimeoutExpired(cmd=["mock"], timeout=0.02)
+
+    orig_fork = getattr(os, "fork", None)
+    if hasattr(os, "fork"):
+        delattr(os, "fork")
+    try:
+        with patch("subprocess.Popen", return_value=mock_proc):
+            code = cmd_daemon(args, None, out, err)
+            assert code == 0
+            assert "CONTINUUM daemon started (pid 99999)" in out.getvalue()
+            assert "pid 12345" not in out.getvalue()
+            assert pid_file.read_text(encoding="utf-8") == "99999"
+    finally:
+        if orig_fork is not None:
+            setattr(os, "fork", orig_fork)  # noqa: B010
+
+
+def test_cmd_daemon_normalizes_sqlite_url_for_active_run_probe(tmp_path: Path) -> None:
+    """Active run probe normalizes sqlite:// URLs to filesystem paths (#1603)."""
+    import argparse
+    import io
+    from unittest.mock import patch
+
+    from continuum.cli.main import cmd_daemon
+    from continuum.models import Run
+
+    db_path = tmp_path / "sqlite_url.db"
+    store = SQLiteStorage(str(db_path))
+    store.create_run(Run(run_id="run_active_123", goal="probe test"))
+    store.close()
+
+    cfg = tmp_path / "gateway.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "upstreams": [
+                    {
+                        "host": "api.example.com",
+                        "action_type": "send",
+                        "key_template": "key:{id}",
+                    }
+                ]
+            }
+        )
+    )
+
+    args = argparse.Namespace(
+        config=str(cfg),
+        tenant=None,
+        run_id=None,
+        db=f"sqlite:///{db_path.as_posix()}",
+        port=0,
+        detach=False,
+        pid_file=None,
+        write_pid=False,
+    )
+    out = io.StringIO()
+    err = io.StringIO()
+
+    captured_run_id = None
+
+    class FakeGatewayServer:
+        def __init__(self, storage_fn, run_id, routes, port=0, bound_tenant=None):
+            nonlocal captured_run_id
+            captured_run_id = run_id
+            self.port = 8765
+
+        def serve_forever(self):
+            pass
+
+        def shutdown(self):
+            pass
+
+    with patch("continuum.gateway.GatewayServer", FakeGatewayServer):
+        code = cmd_daemon(args, None, out, err)
+        assert code == 0
+        assert captured_run_id == "run_active_123"
+
+
+def test_cmd_daemon_unlinks_pid_file_on_gateway_construction_failure(tmp_path: Path) -> None:
+    """Child unlinks pid file if GatewayServer constructor raises an error (#1603)."""
+    import argparse
+    import io
+    import os
+    from unittest.mock import patch
+
+    import pytest
+
+    from continuum.cli.main import cmd_daemon
+
+    cfg = tmp_path / "gateway.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "upstreams": [
+                    {
+                        "host": "api.example.com",
+                        "action_type": "send",
+                        "key_template": "key:{id}",
+                    }
+                ]
+            }
+        )
+    )
+    pid_file = tmp_path / "daemon.pid"
+    pid_file.write_text(str(os.getpid()), encoding="utf-8")
+
+    args = argparse.Namespace(
+        config=str(cfg),
+        tenant=None,
+        run_id="run_123",
+        db=None,
+        port=8765,
+        detach=False,
+        pid_file=str(pid_file),
+        write_pid=False,
+    )
+    out = io.StringIO()
+    err = io.StringIO()
+
+    with (
+        patch("continuum.gateway.GatewayServer", side_effect=RuntimeError("bind failure")),
+        pytest.raises(RuntimeError, match="bind failure"),
+    ):
+        cmd_daemon(args, None, out, err)
+
+    assert not pid_file.exists()
 
 
 def test_match_route_falls_back_to_run_metadata_tenant(tmp_path: Path) -> None:
@@ -2260,6 +3523,87 @@ def test_a_plain_http_upstream_is_reached_and_settles_the_claim(
     assert [e.payload["path"] for e in evidence] == [f"{origin}/v1/invoices"]
 
 
+def test_non_object_json_body_forwarded_to_upstream(
+    db: str, tmp_path: Path, http_upstream: tuple[str, list[bytes]]
+) -> None:
+    """A request whose top level is not a dict forwards its raw bytes (#1774).
+
+    Bulk endpoints taking JSON arrays or routes with static templates need
+    no body fields to render their idempotency keys. The raw wire bytes must
+    reach the upstream rather than being dropped to an empty body.
+    """
+    origin, received = http_upstream
+    registry_path = tmp_path / "gateway_bulk.json"
+    registry_path.write_text(
+        json.dumps(
+            {
+                "upstreams": [
+                    {
+                        "host": origin,
+                        "methods": ["POST"],
+                        "prefix": "/v1/invoices/batch",
+                        "action_type": "bulk_invoices",
+                        "key_template": "bulk-invoices-static",
+                    }
+                ]
+            }
+        )
+    )
+    routes = load_gateway_config(registry_path)
+
+    with SQLiteStorage(db) as store:
+        outcome = ActionLedger(store, "run_1").claim(
+            "bulk_invoices", {}, key="bulk-invoices-static"
+        )
+        key = outcome.key
+    payload = b'[{"id": "O-1"}, {"id": "O-2"}]'
+    with _gateway_for(db, "run_1", routes, tmp_path) as addr:
+        status, body = _post_raw(addr, "/v1/invoices/batch", payload, host=routes[0].host)
+
+    assert status == 200
+    assert body == {"ok": True}
+    assert received == [payload]
+
+    with SQLiteStorage(db) as store:
+        from continuum.actions.ledger import fold_action_events
+
+        action = fold_action_events(store.read_events("run_1"))[key]
+    assert action.status is ActionStatus.COMPLETED
+
+
+def test_empty_json_object_forwarded_to_upstream(
+    db: str, tmp_path: Path, http_upstream: tuple[str, list[bytes]]
+) -> None:
+    """An empty JSON object '{}' is forwarded to the upstream as '{}' (#1774)."""
+    origin, received = http_upstream
+    registry_path = tmp_path / "gateway_empty_obj.json"
+    registry_path.write_text(
+        json.dumps(
+            {
+                "upstreams": [
+                    {
+                        "host": origin,
+                        "methods": ["POST"],
+                        "prefix": "/v1/ping",
+                        "action_type": "ping",
+                        "key_template": "ping-static",
+                    }
+                ]
+            }
+        )
+    )
+    routes = load_gateway_config(registry_path)
+
+    with SQLiteStorage(db) as store:
+        ActionLedger(store, "run_1").claim("ping", {}, key="ping-static")
+    with _gateway_for(db, "run_1", routes, tmp_path) as addr:
+        status, body = _post_raw(addr, "/v1/ping", b"{}", host=routes[0].host)
+
+    assert status == 200
+    assert body == {"ok": True}
+    assert received == [b"{}"]
+
+
 def test_a_route_without_a_scheme_still_means_https(
     db: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2431,3 +3775,444 @@ def test_an_http_route_matches_a_client_spelling_its_default_port(
             run_id="run_1",
         )
         assert decision.allow, host
+
+
+def test_duplicate_json_keys_are_refused_with_400(db: str, gateway: str) -> None:
+    """A re-stated object key does not reach the upstream at all (#1851).
+
+    Python's ``json`` keeps the *last* value for a repeated key, so the claim
+    check read ``"pre_claimed_invoice"`` while a first-key parser (Go, C++)
+    would execute ``"target_invoice"`` -- an id the gateway never authorized.
+    The gateway forwards raw bytes, so the two readings were both live at
+    once. Refusing the body closes both: neither value is forwarded.
+    """
+    claim(db, "invoice:pre_claimed_invoice")
+    status, body = _post_raw(
+        gateway, "/v1/invoices", '{"id": "target_invoice", "id": "pre_claimed_invoice"}'
+    )
+    assert status == 400
+    assert "duplicate key" in body["error"]
+
+
+def test_duplicate_tenant_keys_are_refused_with_400(db: str, gateway: str) -> None:
+    """Re-stating the tenant key cannot bypass tenant isolation either (#1851).
+
+    The same last-key asymmetry applies to the bound-tenant check: one parser
+    reads the tenant the gateway checked, another reads the tenant the upstream
+    runs as. Refuse before any of them is trusted.
+    """
+    claim(db, "invoice:seed")
+    status, body = _post_raw(
+        gateway, "/v1/invoices", '{"id": "seed", "tenant": "a", "tenant": "b"}'
+    )
+    assert status == 400
+    assert "duplicate key" in body["error"]
+
+
+def test_a_body_with_unique_keys_is_unaffected(db: str, gateway: str) -> None:
+    """Refusing duplicates is not a refusal to forward: unique keys pass."""
+    claim(db, "invoice:seed")
+    status, body = _post_raw(gateway, "/v1/invoices", '{"id": "seed"}')
+    assert status != 400 or "duplicate key" not in body.get("error", "")
+
+
+def _make_fake_http_conn(
+    status: int = 200,
+    resp_body: bytes = b'{"ok": true}',
+    recorded: list[dict[str, Any]] | None = None,
+):
+    """Build a fake HTTPConnection class that records requests and returns a canned response."""
+
+    class _FakeResp:
+        def __init__(self) -> None:
+            import io
+
+            self.status = status
+            self._bio = io.BytesIO(resp_body)
+
+        def read(self, n: int = -1) -> bytes:
+            return self._bio.read(n)
+
+        def getheaders(self) -> list[tuple[str, str]]:
+            return [("Content-Type", "application/json")]
+
+        def getheader(self, name: str, default: str | None = None) -> str | None:
+            if name.lower() == "content-type":
+                return "application/json"
+            return default
+
+    class _FakeConn:
+        def __init__(self, _netloc: str, timeout: int = 30) -> None:
+            pass
+
+        def request(
+            self,
+            method: str,
+            path: str,
+            body: bytes | None = None,
+            headers: dict[str, str] | None = None,
+        ) -> None:
+            if recorded is not None:
+                recorded.append(
+                    {"method": method, "path": path, "body": body, "headers": dict(headers or {})}
+                )
+
+        def getresponse(self) -> _FakeResp:
+            return _FakeResp()
+
+        def close(self) -> None:
+            pass
+
+    return _FakeConn
+
+
+def test_gateway_run_id_none_resolves_active_run_and_refuses_when_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GatewayServer(..., run_id=None) returns 403 without an active run and resolves one when present."""
+    empty_db = str(tmp_path / "empty.db")
+    SQLiteStorage(empty_db).close()
+    cfg = load_gateway_config(Path(config_file(tmp_path)))
+
+    server_empty = GatewayServer(lambda: SQLiteStorage(empty_db), None, cfg, port=0)
+    t1 = threading.Thread(target=server_empty.serve_forever, daemon=True)
+    t1.start()
+    try:
+        status, body = _post_to_gateway(
+            f"127.0.0.1:{server_empty.port}", "/v1/invoices", {"id": "I-1"}
+        )
+        assert status == 403
+        assert "no active CONTINUUM run" in body["error"]
+    finally:
+        server_empty.shutdown()
+
+    active_db = str(tmp_path / "active.db")
+    with SQLiteStorage(active_db) as store:
+        store.create_run(Run(run_id="run_dyn", goal="g"))
+        store.append_event("run_dyn", EventType.RUN_STARTED, {"goal": "g"})
+        ActionLedger(store, "run_dyn").claim("send_invoice", {}, key="invoice:I-2")
+
+    monkeypatch.setattr(http.client, "HTTPConnection", _make_fake_http_conn(200))
+    monkeypatch.setattr(http.client, "HTTPSConnection", _make_fake_http_conn(200))
+
+    server_active = GatewayServer(lambda: SQLiteStorage(active_db), None, cfg, port=0)
+    t2 = threading.Thread(target=server_active.serve_forever, daemon=True)
+    t2.start()
+    try:
+        status, body = _post_to_gateway(
+            f"127.0.0.1:{server_active.port}", "/v1/invoices", {"id": "I-2"}
+        )
+        assert status == 200
+        assert body == {"ok": True}
+    finally:
+        server_active.shutdown()
+
+
+def test_gateway_adds_default_content_type_when_missing(
+    db: str, gateway: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Forwarding a body without Content-Type adds Content-Type: application/json."""
+    claim(db, "invoice:I-ct")
+    recorded: list[dict[str, Any]] = []
+    monkeypatch.setattr(http.client, "HTTPConnection", _make_fake_http_conn(200, recorded=recorded))
+    monkeypatch.setattr(
+        http.client, "HTTPSConnection", _make_fake_http_conn(200, recorded=recorded)
+    )
+
+    conn = _REAL_HTTP_CONNECTION(gateway, timeout=10)
+    conn.request(
+        "POST", "/v1/invoices", body=b'{"id": "I-ct"}', headers={"Host": "api.example.com"}
+    )
+    resp = conn.getresponse()
+    resp.read()
+    conn.close()
+
+    assert resp.status == 200
+    assert len(recorded) == 1
+    assert recorded[0]["headers"].get("Content-Type") == "application/json"
+
+
+def test_upstream_4xx_fails_certain_while_5xx_fails_uncertain(
+    db: str, gateway: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """4xx upstream fails the claim certain; 5xx fails it uncertain (re-claimable)."""
+    from continuum.actions.ledger import fold_action_events
+
+    claim(db, "invoice:I-404")
+    monkeypatch.setattr(http.client, "HTTPConnection", _make_fake_http_conn(404, b'{"err":"nope"}'))
+    monkeypatch.setattr(
+        http.client, "HTTPSConnection", _make_fake_http_conn(404, b'{"err":"nope"}')
+    )
+    status_404, _ = _post_to_gateway(gateway, "/v1/invoices", {"id": "I-404"})
+    assert status_404 == 404
+
+    claim(db, "invoice:I-502")
+    monkeypatch.setattr(
+        http.client, "HTTPConnection", _make_fake_http_conn(502, b'{"err":"bad gw"}')
+    )
+    monkeypatch.setattr(
+        http.client, "HTTPSConnection", _make_fake_http_conn(502, b'{"err":"bad gw"}')
+    )
+    status_502, _ = _post_to_gateway(gateway, "/v1/invoices", {"id": "I-502"})
+    assert status_502 == 502
+
+    from continuum.actions.idempotency import idempotency_key
+
+    with SQLiteStorage(db) as store:
+        actions = fold_action_events(store.read_events("run_1"))
+        a404 = actions[idempotency_key("send_invoice", None, scope="run_1", key="invoice:I-404")]
+        a502 = actions[idempotency_key("send_invoice", None, scope="run_1", key="invoice:I-502")]
+        from continuum.models import UnknownSideEffect
+
+        assert a404.status is ActionStatus.FAILED
+        assert a502.status is ActionStatus.UNKNOWN
+        assert a502.side_effect_uncertain is True
+        # 4xx is certain, so it can be re-claimed; 5xx is uncertain, so re-claiming raises UnknownSideEffect.
+        reclaimed_404 = ActionLedger(store, "run_1").claim("send_invoice", {}, key="invoice:I-404")
+        assert reclaimed_404.fresh
+        with pytest.raises(UnknownSideEffect):
+            ActionLedger(store, "run_1").claim("send_invoice", {}, key="invoice:I-502")
+
+
+@pytest.mark.parametrize("method", ["PUT", "PATCH", "DELETE"])
+def test_put_patch_delete_routes_forward_and_settle(
+    db: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    """PUT, PATCH, and DELETE routes are routed, forwarded, and settled like POST."""
+    from continuum.actions.ledger import fold_action_events
+
+    routes = [
+        Route(
+            host="api.example.com",
+            methods=(method,),
+            prefix="/v1/items",
+            action_type="send_invoice",
+            key_template=f"item:{method}:{{id}}",
+            scheme="http",
+        )
+    ]
+    key = f"item:{method}:X-1"
+    claim(db, key)
+
+    recorded: list[dict[str, Any]] = []
+    monkeypatch.setattr(http.client, "HTTPConnection", _make_fake_http_conn(200, recorded=recorded))
+
+    server = GatewayServer(lambda: SQLiteStorage(db), "run_1", routes, port=0)
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        conn = _REAL_HTTP_CONNECTION(f"127.0.0.1:{server.port}", timeout=10)
+        conn.request(
+            method,
+            "/v1/items",
+            body=json.dumps({"id": "X-1"}),
+            headers={"Host": "api.example.com", "Content-Type": "application/json"},
+        )
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 200
+    finally:
+        server.shutdown()
+
+    assert len(recorded) == 1
+    assert recorded[0]["method"] == method
+    with SQLiteStorage(db) as store:
+        actions = fold_action_events(store.read_events("run_1"))
+        assert len(actions) == 1
+        act = next(iter(actions.values()))
+        assert act.status is ActionStatus.COMPLETED
+
+
+def test_413_drain_loop_truncated_and_limit_exceeded(
+    gateway: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The 413 drain loop breaks on truncated streams and refuses bodies exceeding DRAIN_LIMIT_BYTES."""
+    host, port_s = gateway.split(":")
+    port = int(port_s)
+
+    from continuum import gateway as gw_mod
+
+    # 1. Truncated stream: Content-Length > MAX_BODY_BYTES, but client closes after sending 2 bytes.
+    too_big = gw_mod.MAX_BODY_BYTES + 100
+    with socket.create_connection((host, port), timeout=5) as sock:
+        req = (
+            b"POST /v1/invoices HTTP/1.1\r\n"
+            b"Host: api.example.com\r\n"
+            + f"Content-Length: {too_big}\r\n".encode()
+            + b"Connection: close\r\n\r\n"
+            b"{}"
+        )
+        sock.sendall(req)
+        sock.shutdown(socket.SHUT_WR)
+        raw_resp = recv_until_close(sock)
+    assert b"413" in raw_resp.splitlines()[0]
+
+    # 2. Exceeds DRAIN_LIMIT_BYTES: monkeypatch limit low and send more than limit.
+    monkeypatch.setattr("continuum.gateway.DRAIN_LIMIT_BYTES", 1024)
+    with socket.create_connection((host, port), timeout=5) as sock:
+        req = (
+            b"POST /v1/invoices HTTP/1.1\r\n"
+            b"Host: api.example.com\r\n"
+            + f"Content-Length: {too_big}\r\n".encode()
+            + b"Connection: close\r\n\r\n"
+        ) + (b"x" * 2048)
+        sock.sendall(req)
+        sock.shutdown(socket.SHUT_WR)
+        raw_resp = recv_until_close(sock)
+    assert b"413" in raw_resp.splitlines()[0]
+    assert b"too large to drain" in raw_resp
+
+
+def test_match_route_unknown_closed_and_foreign_lookup_exception() -> None:
+    """match_route handles UNKNOWN, closed statuses, and foreign_lookup exceptions."""
+    from types import SimpleNamespace
+
+    route = Route(
+        host="api.example.com",
+        methods=("POST",),
+        prefix="/v1/invoices",
+        action_type="send_invoice",
+        key_template="invoice:{id}",
+    )
+
+    from continuum.actions.idempotency import idempotency_key
+
+    # UNKNOWN status -> reconcile
+    u_key = idempotency_key("send_invoice", None, scope="run_1", key="invoice:U-1")
+    d_unknown = match_route(
+        [route],
+        host="api.example.com",
+        method="POST",
+        path="/v1/invoices",
+        body={"id": "U-1"},
+        actions_by_key={
+            u_key: SimpleNamespace(action_type="send_invoice", status=ActionStatus.UNKNOWN)
+        },
+        run_id="run_1",
+    )
+    assert not d_unknown.allow
+    assert "reconcile" in d_unknown.reason
+
+    # Closed status (e.g. FAILED) -> claim again
+    f_key = idempotency_key("send_invoice", None, scope="run_1", key="invoice:F-1")
+    d_closed = match_route(
+        [route],
+        host="api.example.com",
+        method="POST",
+        path="/v1/invoices",
+        body={"id": "F-1"},
+        actions_by_key={
+            f_key: SimpleNamespace(action_type="send_invoice", status=ActionStatus.FAILED)
+        },
+        run_id="run_1",
+    )
+    assert not d_closed.allow
+    assert "claim again" in d_closed.reason
+
+    # Foreign lookup raising Exception -> degrades to no-claim
+    def _boom(_key: str, *, exclude_run: str | None = None) -> Any:
+        raise RuntimeError("lookup failed")
+
+    mem_route = Route(
+        host="api.example.com",
+        methods=("POST",),
+        prefix="/v1/memory",
+        action_type="memory_write",
+        key_template="memory:shared:{id}",
+    )
+    d_foreign_err = match_route(
+        [mem_route],
+        host="api.example.com",
+        method="POST",
+        path="/v1/memory",
+        body={"id": "X-1"},
+        actions_by_key={},
+        run_id="run_1",
+        storage=SimpleNamespace(supports_action_index=True, foreign_action=_boom),
+    )
+    assert not d_foreign_err.allow
+    assert "no ledger claim" in d_foreign_err.reason
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        [{"host": "api.example.com"}],  # top level is a list, not an object
+        {"upstreams": {"host": "api.example.com"}},  # a mapping, not a list
+        {"upstreams": "api.example.com"},  # a string, not a list
+        {"upstreams": 3},  # a number, not a list
+    ],
+)
+def test_load_gateway_config_rejects_a_non_list_upstreams(tmp_path: Path, payload: object) -> None:
+    """``upstreams`` must be a list; anything else is refused, not guessed (#2380)."""
+    p = tmp_path / "gateway.json"
+    p.write_text(json.dumps(payload))
+    with pytest.raises(GatewayConfigError, match="expected") as excinfo:
+        load_gateway_config(p)
+    assert "upstreams" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("payload", [{}, {"upstreams": []}])
+def test_load_gateway_config_accepts_an_empty_registry(
+    tmp_path: Path, payload: dict[str, object]
+) -> None:
+    """No ``upstreams`` key, or an empty one, loads as no routes (#2380)."""
+    p = tmp_path / "gateway.json"
+    p.write_text(json.dumps(payload))
+    assert load_gateway_config(p) == []
+
+
+@pytest.mark.parametrize(
+    "key_template",
+    [
+        "memory:{store_id}:{namespace}:{record_key}",
+        "mem:{store_id}:{record_key}",
+    ],
+)
+def test_load_gateway_config_requires_a_tenant_in_memory_templates(
+    tmp_path: Path, key_template: str
+) -> None:
+    """A memory template naming every placeholder but the tenant is refused (#2380).
+
+    The ``{tenant}``/``{tenant_id}`` placeholder is what scopes the identity to
+    a tenant; without it the template below is complete in every other respect,
+    so the refusal pins the tenant arm (gateway.py line 255) alone.
+    """
+    bad_cfg = tmp_path / "bad_gw.json"
+    bad_cfg.write_text(
+        json.dumps(
+            {
+                "upstreams": [
+                    {
+                        "host": "vector.internal",
+                        "action_type": "memory_write",
+                        "key_template": key_template,
+                    }
+                ]
+            }
+        )
+    )
+    with pytest.raises(GatewayConfigError, match=r"missing required placeholder\(s\): tenant"):
+        load_gateway_config(bad_cfg)
+
+
+def test_load_gateway_config_accepts_tenant_spelled_without_id(tmp_path: Path) -> None:
+    """``{tenant}`` satisfies the tenant placeholder as ``{tenant_id}`` does (#2380)."""
+    good_cfg = tmp_path / "good_gw.json"
+    good_cfg.write_text(
+        json.dumps(
+            {
+                "upstreams": [
+                    {
+                        "host": "vector.internal",
+                        "action_type": "memory_write",
+                        "key_template": "memory:{store_id}:{tenant}:{namespace}:{record_key}",
+                    }
+                ]
+            }
+        )
+    )
+    routes = load_gateway_config(good_cfg)
+    assert len(routes) == 1
+    assert routes[0].key_template == "memory:{store_id}:{tenant}:{namespace}:{record_key}"

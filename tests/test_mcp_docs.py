@@ -110,7 +110,7 @@ async def test_the_audit_coverage_table_lists_every_served_tool(server: Any) -> 
     assert len(covered) == len(set(covered)), "a tool is audited twice"
     served = {tool.name for tool in await server.list_tools()}
     assert set(covered) == served
-    assert "All 13 tools were exercised" in text
+    assert "All 20 tools were exercised" in text
 
 
 def test_the_page_carries_no_em_dashes() -> None:
@@ -135,7 +135,8 @@ TOOL_COUNT_DOCS = [
 #: "twelve MCP tools", "the twelve-tool server". The number may be digits or
 #: a word up to thirteen, and up to one adjective may sit before "tools".
 _TOOL_COUNT_CLAIM = re.compile(
-    r"\b(\d+|eleven|twelve|thirteen)[-\s]+(?:stdio\s+|MCP\s+)?tools\b", re.IGNORECASE
+    r"\b(\d+|eleven|twelve|thirteen)[-\s]+(?:(?:stdio\s+|MCP\s+)?tools\b|tool\s+server\b)",
+    re.IGNORECASE,
 )
 _WORD_TO_NUM = {"eleven": 11, "twelve": 12, "thirteen": 13}
 

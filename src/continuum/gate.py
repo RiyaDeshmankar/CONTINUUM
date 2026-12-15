@@ -30,13 +30,16 @@ intent, and silently letting everything through would defeat it.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from continuum.actions.idempotency import idempotency_key
 from continuum.events import EventType
+
+if TYPE_CHECKING:
+    from continuum.adapters.verification import ConsensusResult, SecondModelConfig
 
 __all__ = [
     "DEFAULT_GATE_CONFIG_PATH",
@@ -47,7 +50,9 @@ __all__ = [
     "MEMORY_REQUIRED_FIELDS",
     "is_memory_template",
     "is_memory_key",
+    "split_memory_key",
     "load_gate_config",
+    "load_second_model_config",
     "normalize_key_value",
     "render_key",
     "derive_memory_key",
@@ -219,6 +224,8 @@ class Decision:
     #: resembles by resource tokens. Non-empty only on unclaimed denials that
     #: look like deliberate divergence after a restore, never on allow.
     fork_candidates: tuple[Any, ...] = ()
+    #: Optional second-model consensus verdict when enabled in gate config (#2168).
+    consensus: ConsensusResult | None = None
 
 
 def is_memory_template(template: str) -> bool:
@@ -234,6 +241,37 @@ def is_memory_template(template: str) -> bool:
 def is_memory_key(rendered: str) -> bool:
     """Whether a rendered key is a memory-store identity."""
     return rendered.startswith(MEMORY_KEY_PREFIXES)
+
+
+def split_memory_key(rendered: str) -> tuple[str, str] | None:
+    """The ``(tenant, record_key)`` a memory key is scoped to, or None.
+
+    A memory key carries the tenant in a fixed position so the boundary is part
+    of the identity rather than something the caller asserts alongside it. Two
+    shapes are in circulation and both put the tenant third:
+
+    ``mem:{store_id}:{tenant}:{record_key...}`` and
+    ``memory:{store_id}:{tenant}:{namespace}:{record_key...}``.
+
+    The record key keeps any colons it contains (``doc:section:1`` is one record
+    key, not three segments), so the whole tail after the tenant-identifying
+    prefix is returned verbatim. Returns None when the key is not a memory key
+    or does not carry enough segments to place the tenant, because a key that
+    cannot be parsed cannot be shown to belong to anyone and must not be
+    silently attributed (issue #1417).
+    """
+    if not is_memory_key(rendered):
+        return None
+    parts = rendered.split(":")
+    if rendered.startswith("memory:"):
+        # memory:{store_id}:{tenant}:{namespace}:{record_key...}
+        if len(parts) < 5:
+            return None
+        return parts[2], ":".join(parts[4:])
+    # mem:{store_id}:{tenant}:{record_key...}
+    if len(parts) < 4:
+        return None
+    return parts[2], ":".join(parts[3:])
 
 
 def load_gate_config(path: Path) -> dict[str, dict[str, Any]] | None:
@@ -257,12 +295,43 @@ def load_gate_config(path: Path) -> dict[str, dict[str, Any]] | None:
         raise GateConfigError(f"{location} is not valid JSON ({exc})") from exc
     if not isinstance(raw, dict) or not isinstance(raw.get("tools", {}), dict):
         raise GateConfigError(f"{location}: expected {{'tools': {{...}}}}")
+    raw_second_model = raw.get("second_model")
+    if raw_second_model is not None:
+        from continuum.adapters.verification import parse_second_model_config
+
+        try:
+            parse_second_model_config(raw_second_model, location=f"{location}: second_model")
+        except ValueError as exc:
+            raise GateConfigError(str(exc)) from exc
     tools = raw.get("tools") or {}
     for tool, spec in tools.items():
         if not isinstance(spec, dict) or not isinstance(spec.get("key_template"), str):
             raise GateConfigError(f"{location}: tool {tool!r} needs a string 'key_template'")
         if spec.get("action_type") is not None and not isinstance(spec.get("action_type"), str):
             raise GateConfigError(f"{location}: tool {tool!r} 'action_type' must be a string")
+        raw_tool_second_model = spec.get("second_model")
+        if raw_tool_second_model is not None:
+            from continuum.adapters.verification import parse_second_model_config
+
+            try:
+                parse_second_model_config(
+                    raw_tool_second_model, location=f"{location}: tool {tool!r} second_model"
+                )
+            except ValueError as exc:
+                raise GateConfigError(str(exc)) from exc
+        raw_similarity = spec.get("similarity")
+        if raw_similarity is not None:
+            # Validated here rather than at classify time so a typo in the
+            # registry breaks the gate loudly on the next call instead of
+            # silently degrading every classification for that tool (#1029).
+            from continuum.replay_similarity import similarity_backend
+
+            try:
+                similarity_backend(raw_similarity)
+            except (ValueError, TypeError) as exc:
+                raise GateConfigError(
+                    f"{location}: tool {tool!r} 'similarity' is invalid: {exc}"
+                ) from exc
         template = spec.get("key_template", "")
         if is_memory_template(template):
             import string as _string
@@ -288,6 +357,28 @@ def load_gate_config(path: Path) -> dict[str, dict[str, Any]] | None:
                     f"must include placeholders {required_fields}, missing {missing}"
                 )
     return tools
+
+
+def load_second_model_config(path: Path) -> SecondModelConfig | None:
+    """Read optional ``second_model`` configuration from ``gate.json`` (issue #2168)."""
+    if not path.exists():
+        return None
+    location = path.resolve()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise GateConfigError(f"{location} is not valid JSON ({exc})") from exc
+    if not isinstance(raw, dict):
+        raise GateConfigError(f"{location}: expected {{'tools': {{...}}}}")
+    section = raw.get("second_model")
+    if section is None:
+        return None
+    from continuum.adapters.verification import parse_second_model_config
+
+    try:
+        return parse_second_model_config(section, location=f"{location}: second_model")
+    except ValueError as exc:
+        raise GateConfigError(str(exc)) from exc
 
 
 def normalize_key_value(value: Any) -> Any:
@@ -381,6 +472,40 @@ def derive_memory_key(
     return rendered
 
 
+def _apply_second_model_consensus(
+    decision: Decision,
+    *,
+    tool_name: str,
+    tool_input: Mapping[str, Any],
+    second_model: SecondModelConfig | Mapping[str, Any] | None,
+    consensus_verifier: Callable[[str], Any] | None,
+    primary_reasoning: str,
+) -> Decision:
+    if not decision.allow or (second_model is None and consensus_verifier is None):
+        return decision
+    from continuum.security.trust_gate import verify_action
+
+    try:
+        result = verify_action(
+            action=tool_name,
+            context=tool_input,
+            primary_reasoning=primary_reasoning,
+            config=second_model,
+            verifier=consensus_verifier,
+        )
+    except ValueError as exc:
+        return Decision(False, f"gate configuration error: {exc}")
+
+    if not result.agreed:
+        prefix = (
+            "SECOND_MODEL_DISAGREED" if result.status == "disagreed" else "SECOND_MODEL_UNAVAILABLE"
+        )
+        return Decision(False, f"{prefix}: {result.reason}", consensus=result)
+    return Decision(
+        True, decision.reason, fork_candidates=decision.fork_candidates, consensus=result
+    )
+
+
 def decide(
     config: Mapping[str, Mapping[str, Any]] | None,
     tool_name: str,
@@ -390,6 +515,9 @@ def decide(
     actions_by_key: Mapping[str, Any],
     storage: Any | None = None,
     consumed_authorities: Mapping[str, Any] | None = None,
+    second_model: SecondModelConfig | Mapping[str, Any] | None = None,
+    consensus_verifier: Callable[[str], Any] | None = None,
+    primary_reasoning: str | None = None,
 ) -> Decision:
     """Decide whether one tool call may proceed.
 
@@ -400,8 +528,55 @@ def decide(
     lookup via the ledger's ``action_index`` also denies a duplicate that
     was completed in another run, which is the cross-run tenancy guarantee
     for memory writes (issue #565). Authority resurrection is also checked
-    when ``consumed_authorities`` is supplied (issue #289b).
+    when ``consumed_authorities`` is supplied (issue #289b). When
+    ``second_model`` or ``consensus_verifier`` is provided for an allowed
+    gated call, second-model consensus runs before permitting execution.
     """
+    verdict = _decide_core(
+        config,
+        tool_name,
+        tool_input,
+        run_id=run_id,
+        actions_by_key=actions_by_key,
+        storage=storage,
+        consumed_authorities=consumed_authorities,
+    )
+    if not verdict.allow:
+        return verdict
+    spec = config.get(tool_name) if config is not None else None
+    if config is not None and spec is None:
+        return verdict
+    effective_sm = (
+        spec.get("second_model")
+        if isinstance(spec, Mapping) and spec.get("second_model") is not None
+        else second_model
+    )
+    reasoning_text = (
+        primary_reasoning
+        if primary_reasoning is not None
+        else str(tool_input.get("reasoning", "") or "")
+    )
+    return _apply_second_model_consensus(
+        verdict,
+        tool_name=tool_name,
+        tool_input=tool_input,
+        second_model=effective_sm,
+        consensus_verifier=consensus_verifier,
+        primary_reasoning=reasoning_text,
+    )
+
+
+def _decide_core(
+    config: Mapping[str, Mapping[str, Any]] | None,
+    tool_name: str,
+    tool_input: Mapping[str, Any],
+    *,
+    run_id: str,
+    actions_by_key: Mapping[str, Any],
+    storage: Any | None = None,
+    consumed_authorities: Mapping[str, Any] | None = None,
+) -> Decision:
+    """Evaluate ledger, authority, and key rules prior to second-model consensus."""
     # Authority resurrection check (issue #289b): if any string value in the
     # tool input matches a consumed authority, refuse before any ledger check.
     # The check is value-based rather than field-name based so that drift in
@@ -508,6 +683,26 @@ def decide(
     from continuum.replayguard import GuardKind
     from continuum.replayguard import evaluate as core_evaluate
 
+    # Semantic dedup is opt-in per tool (issue #1029): a tool that renders a
+    # key from free text -- "pay invoice INV-001" vs "settle INV-001" -- misses
+    # its own prior claim under exact matching and fires twice. Configured
+    # through the registry, defaulting to exact so every other tool is
+    # unaffected. Memory keys are deliberately excluded: their duplicate check
+    # is cross-run and tenancy-scoped, where a paraphrase match is not evidence
+    # of the same write.
+    similarity = None
+    raw_similarity = spec.get("similarity")
+    if raw_similarity is not None:
+        try:
+            from continuum.replay_similarity import similarity_backend
+
+            similarity = similarity_backend(raw_similarity)
+        except (ValueError, TypeError) as exc:
+            return Decision(
+                False,
+                f"gate configuration error: similarity for {tool_name!r} is invalid: {exc}",
+            )
+
     # Single source of truth (#237): the gate classifies through the shared
     # replayguard core, then renders its own registry-aware messages.
     decision = core_evaluate(
@@ -515,6 +710,8 @@ def decide(
         rendered_key=rendered,
         run_id=run_id,
         actions_by_key=actions_by_key,
+        similarity=similarity,
+        arguments=tool_input,
     )
     action = actions_by_key.get(decision.key) if decision.key else None
 
@@ -549,11 +746,20 @@ def decide(
             )
         return Decision(False, message, fork_candidates=candidates)
     if decision.kind is GuardKind.SKIP_DUPLICATE:
+        # A similarity match answers from a differently-keyed prior, so say so:
+        # without the note an operator reads this as an exact duplicate and
+        # cannot tell the two renderings apart (issue #1029).
+        similarity_note = ""
+        if decision.matched_by_similarity and similarity is not None:
+            similarity_note = (
+                f" (matched by {similarity.kind.value} similarity to a prior call,"
+                f" not the rendered key)"
+            )
         return Decision(
             False,
             f"{action_type!r} with key {rendered!r} was already completed"
             + (f" (external id {action.external_id!r})" if action and action.external_id else "")
-            + ". Do not repeat it.",
+            + f". Do not repeat it.{similarity_note}",
         )
     if decision.kind is GuardKind.BLOCK_UNCERTAIN:
         return Decision(
